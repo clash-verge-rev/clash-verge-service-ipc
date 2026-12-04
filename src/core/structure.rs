@@ -314,7 +314,7 @@ pub struct Response<T> {
 impl Default for CoreConfig {
     fn default() -> Self {
         let core_ipc_path = if cfg!(windows) {
-            format!(r"\\.\pipe\verge-mihomo-{}", crate::CHANNEL_IDENTITY.id)
+            r"\\.\pipe\verge-mihomo-production".to_owned()
         } else if cfg!(feature = "test") {
             "/tmp/clash-verge-service-ipc-test/mihomo.sock".to_string()
         } else if cfg!(target_os = "macos") {

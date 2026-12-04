@@ -1,4 +1,3 @@
-mod channel;
 mod core;
 #[cfg(any(feature = "client", feature = "standalone"))]
 pub mod management;
@@ -6,10 +5,12 @@ pub mod management;
 #[cfg(feature = "client")]
 mod client;
 
-pub use channel::{
-    CHANNEL_IDENTITY, ChannelIdentity, MACOS_APP_BUNDLE_ID, MACOS_SERVICE_ID, SERVICE_DISPLAY_NAME, SERVICE_SLUG,
-    WINDOWS_SERVICE_NAME,
-};
+pub const SERVICE_SLUG: &str = "clash-verge-service";
+pub const WINDOWS_SERVICE_NAME: &str = "clash_verge_service";
+pub const SERVICE_DISPLAY_NAME: &str = "Clash Verge Service";
+pub const MACOS_APP_BUNDLE_ID: &str = "io.github.clash-verge-rev.clash-verge-rev";
+pub const MACOS_SERVICE_ID: &str = "io.github.clash-verge-rev.clash-verge-rev.service";
+
 pub use core::{
     AuthenticatedRequest, AuthenticatedSessionRequest, ClashConfig, CoreAvailability, CoreConfig, CoreInspection,
     CoreRequirement, InstallationStatus, IpcCommand, MacosProxyConfig, OWNER_TOKEN_FILE_NAME, OwnerCredentials,
