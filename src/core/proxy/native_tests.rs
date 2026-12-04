@@ -295,7 +295,7 @@ async fn start(owner: &OwnerCredentials, sequence: u8) -> Result<OwnerSessionPro
         owner,
         &StartClashRequest {
             proposed_session_token: token.clone(),
-            macos_proxy: None,
+
             runtime: RuntimeBundle {
                 yaml: "mode: rule\n".into(),
                 assets: Vec::new(),
@@ -310,7 +310,7 @@ async fn start(owner: &OwnerCredentials, sequence: u8) -> Result<OwnerSessionPro
     )
     .await?;
     ensure!(response.code == 0, "Start failed: {}", response.message);
-    let generation = response.data.context("Start omitted result")?.session.generation;
+    let generation = response.data.context("Start omitted result")?.generation;
     eprintln!(
         "native Start: generation={generation}, pid={:?}",
         status(owner).await?.core_pid

@@ -2,6 +2,47 @@
 
 use anyhow::Error;
 
+// Runtime execution locks were removed; only uninstall and upgrade cleanup need the old path.
+pub(crate) struct LegacyExecutionLockCleanup;
+
+impl Drop for LegacyExecutionLockCleanup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let root = std::path::PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let root = {
+            use std::os::windows::ffi::OsStringExt as _;
+            use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+            let mut buffer = vec![0u16; 32768];
+            let size = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+            if size == 0 || size >= buffer.len() {
+                return;
+            }
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size])).join("Temp")
+        };
+        #[cfg(feature = "test")]
+        let path = root.join("clash-verge-service.core-execution-test.lock");
+        #[cfg(not(feature = "test"))]
+        let path = root.join("clash-verge-service.core-execution.lock");
+        #[cfg(unix)]
+        let _guard = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(platform_lib::O_NOFOLLOW | platform_lib::O_NONBLOCK)
+                .open(&path)
+            else {
+                return;
+            };
+            if !file.metadata().is_ok_and(|metadata| metadata.is_file()) || file.try_lock().is_err() {
+                return;
+            }
+            file
+        };
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub(crate) fn repair_active_owner_state() -> Result<(), Error> {
     if let Some(backup) = clash_verge_service_ipc::repair_active_owner_state()? {
         eprintln!(

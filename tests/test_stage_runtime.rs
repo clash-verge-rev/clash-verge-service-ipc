@@ -48,12 +48,11 @@ impl RunningCore {
             &StartClashRequest {
                 runtime: bundle(&app_root, "mode: rule\n"),
                 proposed_session_token: token.clone(),
-                macos_proxy: None,
             },
         )
         .await?;
         anyhow::ensure!(response.code == 0, "{}", response.message);
-        let generation = response.data.context("start omitted its result")?.session.generation;
+        let generation = response.data.context("start omitted its result")?.generation;
         let pid = get_status(&credentials)
             .await?
             .data

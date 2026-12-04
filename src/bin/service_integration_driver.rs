@@ -105,7 +105,6 @@ async fn start_flow() -> anyhow::Result<()> {
         &StartClashRequest {
             runtime: config,
             proposed_session_token: session_token()?,
-            macos_proxy: None,
         },
     )
     .await?;
@@ -115,7 +114,6 @@ async fn start_flow() -> anyhow::Result<()> {
     let generation = response
         .data
         .ok_or_else(|| anyhow::anyhow!("service Start response omitted session"))?
-        .session
         .generation;
     println!("{generation}");
     Ok(())

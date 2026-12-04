@@ -115,13 +115,13 @@ mod tests {
             port: 7897,
             bypass: String::new(),
         };
-        old.apply(Some(&config)).await?;
+        old.apply(&config).await?;
         old.finish().await?;
-        assert!(old.apply(Some(&config)).await.is_err());
+        assert!(old.apply(&config).await.is_err());
         let current = super::ProxyScope::default();
-        current.apply(Some(&config)).await?;
+        current.apply(&config).await?;
         old.finish().await?;
-        assert!(current.apply(Some(&config)).await.is_ok());
+        assert!(current.apply(&config).await.is_ok());
         Ok(())
     }
     use super::validate_proxy_config;
@@ -287,10 +287,7 @@ impl ProxyScope {
         Ok(())
     }
 
-    pub(super) async fn apply(&self, config: Option<&MacosProxyConfig>) -> anyhow::Result<ProxyApplyOutcome> {
-        let Some(config) = config else {
-            return Ok(ProxyApplyOutcome::NotRequested);
-        };
+    pub(super) async fn apply(&self, config: &MacosProxyConfig) -> anyhow::Result<ProxyApplyOutcome> {
         validate_proxy_config(config)?;
         #[allow(unused_mut)]
         let mut state = self.state.lock().await;

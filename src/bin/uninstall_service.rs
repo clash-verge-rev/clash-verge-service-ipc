@@ -113,6 +113,7 @@ fn main() -> Result<(), Error> {
         return Ok(());
     }
     let _gate = enter_repair_gate()?;
+    let _cleanup = shared::LegacyExecutionLockCleanup;
     let debug = env::args().any(|arg| arg == "--debug");
 
     let _ = uninstall_old_service();
@@ -155,6 +156,7 @@ fn main() -> Result<(), Error> {
         return Ok(());
     }
     let _gate = enter_repair_gate()?;
+    let _cleanup = shared::LegacyExecutionLockCleanup;
     let debug = env::args().any(|arg| arg == "--debug");
     let service_name = clash_verge_service_ipc::SERVICE_SLUG;
 
@@ -216,6 +218,7 @@ fn main() -> anyhow::Result<()> {
     // Resolve before deleting the SCM registration that may supply the recovery path.
     clash_verge_service_ipc::service_paths()?;
     let _gate = enter_repair_gate()?;
+    let _cleanup = shared::LegacyExecutionLockCleanup;
     let manager_access = ServiceManagerAccess::CONNECT;
     let service_manager = ServiceManager::local_computer(None::<&str>, manager_access)?;
 

@@ -305,7 +305,6 @@ pub struct CoreManager {
     watchdog_shutdown: Option<oneshot::Sender<Option<Instant>>>,
     watchdog_handle: Option<JoinHandle<Result<()>>>,
     failed_child: Arc<Mutex<Option<ChildGuard>>>,
-    execution: Option<Arc<crate::execution::CoreExecutionGuard>>,
     proxy: Arc<crate::core::proxy::ProxyScope>,
 }
 
@@ -345,7 +344,6 @@ impl CoreManager {
             watchdog_shutdown: None,
             watchdog_handle: None,
             failed_child: Arc::new(Mutex::new(None)),
-            execution: None,
             proxy: Arc::new(crate::core::proxy::ProxyScope::default()),
         }
     }
@@ -366,7 +364,7 @@ impl CoreManager {
     pub async fn start_core(&mut self, config: ClashConfig, owner: OwnerIdentity) -> Result<()> {
         ensure_startup_reconciled()?;
         set_core_lifecycle_state(ServiceLifecycleState::Starting);
-        if self.status.read().core_pid.is_some() || self.execution.is_some() {
+        if self.status.read().core_pid.is_some() || self.watchdog_handle.is_some() {
             info!("Core is already running, stopping existing instance");
             self.stop_core().await?;
         }
@@ -375,20 +373,6 @@ impl CoreManager {
             Some(active) if active.identity == owner => crate::core::proxy::ProxyScope::restored(active),
             _ => Arc::new(crate::core::proxy::ProxyScope::default()),
         };
-        let execution = std::sync::Arc::new(crate::execution::CoreExecutionGuard::acquire()?);
-        let result = self.start_reserved_core(config, owner, execution.clone()).await;
-        if result.is_ok() || self.status.read().core_pid.is_some() {
-            self.execution = Some(execution);
-        }
-        result
-    }
-
-    async fn start_reserved_core(
-        &mut self,
-        config: ClashConfig,
-        owner: OwnerIdentity,
-        execution: Arc<crate::execution::CoreExecutionGuard>,
-    ) -> Result<()> {
         info!("Starting core with config: {:?}", config);
 
         prepare_core_ipc_socket(&config.core_config.core_ipc_path, &owner)?;
@@ -440,7 +424,7 @@ impl CoreManager {
         }
         self.running_config = Some(config.clone());
 
-        self.start_watchdog(child_guard, config, owner, execution);
+        self.start_watchdog(child_guard, config, owner);
         set_core_lifecycle_state(ServiceLifecycleState::Running);
 
         Ok(())
@@ -493,13 +477,7 @@ impl CoreManager {
         proxy_result.context("core stopped but its proxy cleanup remains pending")
     }
 
-    fn start_watchdog(
-        &mut self,
-        child_guard: ChildGuard,
-        config: ClashConfig,
-        owner: OwnerIdentity,
-        execution: Arc<crate::execution::CoreExecutionGuard>,
-    ) {
+    fn start_watchdog(&mut self, child_guard: ChildGuard, config: ClashConfig, owner: OwnerIdentity) {
         let proxy = Arc::clone(&self.proxy);
         let shared_status = Arc::clone(&self.status);
         let failed_child_arc = Arc::clone(&self.failed_child);
@@ -507,7 +485,6 @@ impl CoreManager {
         let watchdog_config = watchdog_config();
 
         let handle = tokio::spawn(async move {
-            let _execution = execution;
             let mut recovery_exhausted = false;
             let mut child_guard = Some(child_guard);
             let mut shutdown_rx = shutdown_rx;
@@ -709,7 +686,6 @@ impl CoreManager {
     }
 
     async fn after_stop(&mut self, core_ipc_path: Option<String>) {
-        self.execution.take();
         #[cfg(unix)]
         {
             use std::path::Path;
@@ -1152,7 +1128,6 @@ mod tests {
         };
         let mut manager = CoreManager::new();
         manager.status.write().started(Some(pid));
-        let reservation = Arc::new(crate::execution::CoreExecutionGuard::acquire()?);
         manager.start_watchdog(
             guard,
             config,
@@ -1160,7 +1135,6 @@ mod tests {
                 uid: unsafe { platform_lib::geteuid() },
                 gid: unsafe { platform_lib::getegid() },
             },
-            reservation,
         );
         let error = tokio::time::timeout(
             Duration::from_secs(5),

@@ -219,39 +219,16 @@ pub(crate) fn unix_mihomo_ipc_path(runtime_root: &Path, uid: u32) -> PathBuf {
 }
 
 pub fn mihomo_ipc_path(identity: &OwnerIdentity) -> String {
-    match identity {
-        OwnerIdentity::Unix { uid: _uid, .. } => {
-            #[cfg(windows)]
-            {
-                let channel_id = if cfg!(feature = "test") {
-                    "test"
-                } else {
-                    crate::CHANNEL_IDENTITY.id
-                };
-                format!(r"\\.\pipe\verge-mihomo-{}-{}", channel_id, owner_key(identity))
-            }
-
-            #[cfg(unix)]
-            {
-                #[cfg(feature = "test")]
-                let runtime_root = PathBuf::from("/tmp/clash-verge-service-ipc-test");
-                #[cfg(not(feature = "test"))]
-                let runtime_root = runtime_dir();
-
-                unix_mihomo_ipc_path(&runtime_root, *_uid)
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        }
-        OwnerIdentity::Windows { .. } => {
-            let channel_id = if cfg!(feature = "test") {
-                "test"
-            } else {
-                crate::CHANNEL_IDENTITY.id
-            };
-            format!(r"\\.\pipe\verge-mihomo-{}-{}", channel_id, owner_key(identity))
-        }
+    #[cfg(unix)]
+    if let OwnerIdentity::Unix { uid, .. } = identity {
+        #[cfg(feature = "test")]
+        let root = PathBuf::from("/tmp/clash-verge-service-ipc-test");
+        #[cfg(not(feature = "test"))]
+        let root = runtime_dir();
+        return unix_mihomo_ipc_path(&root, *uid).to_string_lossy().into_owned();
     }
+    let channel = if cfg!(feature = "test") { "test" } else { "production" };
+    format!(r"\\.\pipe\verge-mihomo-{channel}-{}", owner_key(identity))
 }
 
 #[cfg(test)]

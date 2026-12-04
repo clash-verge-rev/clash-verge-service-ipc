@@ -53,90 +53,12 @@ jobs:
       - name: Run all-feature Clippy
         run: cargo clippy --all-features --all-targets -- -D warnings
 
+      - name: Preserve untrusted nonempty installer directories
+        if: runner.os == 'Windows'
+        run: cargo test --features "standalone client" --lib untrusted_nonempty_installer_directory_preserves_state
+
       - name: Run cargo test
         run: cargo test --all-features
-
-      - name: Benchmark native process probe against legacy CLI
-        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
-        env:
-          CLASH_VERGE_PROCESS_BENCH_OUTPUT: process-probe-benchmark.json
-          CLASH_VERGE_PROCESS_BENCH_GIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: cargo test --release --all-features --lib core::process::tests::benchmark_native_process_probe_against_legacy_cli -- --exact --ignored --nocapture
-
-      - name: Upload process probe benchmark
-        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@v7
-        with:
-          name: process-probe-benchmark-${{ runner.os }}
-          path: process-probe-benchmark.json
-          if-no-files-found: error
-
-  benchmark-summary:
-    name: Native Process Benchmark Summary
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
-    needs: cargo-tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Download process probe benchmarks
-        uses: actions/download-artifact@v8
-        with:
-          pattern: process-probe-benchmark-*
-          path: process-probe-benchmarks
-
-      - name: Publish cross-platform benchmark diff
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const fs = require("fs");
-            const path = require("path");
-            const root = "process-probe-benchmarks";
-            const reports = fs.readdirSync(root, { withFileTypes: true })
-              .filter((entry) => entry.isDirectory())
-              .map((entry) => JSON.parse(fs.readFileSync(
-                path.join(root, entry.name, "process-probe-benchmark.json"),
-                "utf8",
-              )))
-              .sort((left, right) => left.platform.localeCompare(right.platform));
-            if (reports.length !== 3) {
-              throw new Error(`expected 3 platform reports, found ${reports.length}`);
-            }
-            const milliseconds = (nanoseconds) => (nanoseconds / 1_000_000).toFixed(3);
-            await core.summary
-              .addHeading("Native process probe vs legacy CLI")
-              .addRaw("Each row is a same-runner comparison; absolute timings are not compared across runner types.\n\n")
-              .addTable([
-                [
-                  { data: "Platform", header: true },
-                  { data: "Architecture", header: true },
-                  { data: "Native median", header: true },
-                  { data: "Legacy median", header: true },
-                  { data: "Native p95", header: true },
-                  { data: "Legacy p95", header: true },
-                  { data: "Median speedup", header: true },
-                ],
-                ...reports.map((report) => [
-                  report.platform,
-                  report.arch,
-                  `${milliseconds(report.native.median_ns)} ms`,
-                  `${milliseconds(report.legacy_cli.median_ns)} ms`,
-                  `${milliseconds(report.native.p95_ns)} ms`,
-                  `${milliseconds(report.legacy_cli.p95_ns)} ms`,
-                  `${report.median_speedup.toFixed(2)}x`,
-                ]),
-              ])
-              .write();
-            fs.writeFileSync(
-              "process-probe-benchmark-summary.json",
-              `${JSON.stringify(reports, null, 2)}\n`,
-            );
-
-      - name: Upload cross-platform benchmark diff
-        uses: actions/upload-artifact@v7
-        with:
-          name: process-probe-benchmark-summary
-          path: process-probe-benchmark-summary.json
-          if-no-files-found: error
 
   service-flow:
     name: Service Integration (${{ matrix.os }})
@@ -162,7 +84,14 @@ jobs:
 
       - name: Install service (Linux)
         if: runner.os == 'Linux'
-        run: sudo target/release/clash-verge-service-install --debug
+        run: |
+          lock=/tmp/clash-verge-service.core-execution-test.lock
+          mkdir "$lock"
+          sudo target/release/clash-verge-service-install --debug
+          rmdir "$lock"
+          touch "$lock"
+          sudo target/release/clash-verge-service-install --debug
+          test ! -e "$lock"
 
       - name: Verify service (Linux)
         if: runner.os == 'Linux'
@@ -195,12 +124,22 @@ jobs:
         if: ${{ always() && runner.os == 'Linux' }}
         run: |
           if [ -x target/release/clash-verge-service-uninstall ]; then
+            lock=/tmp/clash-verge-service.core-execution-test.lock
+            touch "$lock"
             sudo target/release/clash-verge-service-uninstall --debug
+            test ! -e "$lock"
           fi
 
       - name: Install service (macOS)
         if: runner.os == 'macOS'
-        run: sudo target/release/clash-verge-service-install --debug
+        run: |
+          lock=/tmp/clash-verge-service.core-execution-test.lock
+          mkdir "$lock"
+          sudo target/release/clash-verge-service-install --debug
+          rmdir "$lock"
+          touch "$lock"
+          sudo target/release/clash-verge-service-install --debug
+          test ! -e "$lock"
 
       - name: Verify service (macOS)
         if: runner.os == 'macOS'
@@ -233,7 +172,10 @@ jobs:
         if: ${{ always() && runner.os == 'macOS' }}
         run: |
           if [ -x target/release/clash-verge-service-uninstall ]; then
+            lock=/tmp/clash-verge-service.core-execution-test.lock
+            touch "$lock"
             sudo target/release/clash-verge-service-uninstall --debug
+            test ! -e "$lock"
           fi
 
       - name: Clear service state for the native regression (macOS)
@@ -276,7 +218,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $lock = Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp/clash-verge-service.core-execution-test.lock'
+          New-Item -ItemType Directory -Path $lock
           & "$env:GITHUB_WORKSPACE\\target\\release\\clash-verge-service-install.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath $lock
+          New-Item -ItemType File -Path $lock
+          & "$env:GITHUB_WORKSPACE\\target\\release\\clash-verge-service-install.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path -LiteralPath $lock) { throw "installer retained obsolete lock" }
           Start-Sleep -Seconds 2
 
       - name: Verify service (Windows)
@@ -328,6 +278,9 @@ jobs:
             if (-not (Test-Path -LiteralPath $uninstaller)) {
               throw "service is installed but the uninstaller was not built"
             }
+            $lock = Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp/clash-verge-service.core-execution-test.lock'
+            New-Item -ItemType File -Path $lock
             & $uninstaller
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path -LiteralPath $lock) { throw "uninstaller retained obsolete lock" }
           }
