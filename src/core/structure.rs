@@ -498,7 +498,7 @@ pub struct InstallationStatus {
     pub service_sha256: String,
     pub protocol: ProtocolInfo,
     pub cores: Vec<CoreInspection>,
-    /// Global occupancy; deliberately omits other owners' identities and process details.
+    /// Whether the service is running or recovering its core.
     pub core_busy: bool,
 }
 

@@ -576,7 +576,7 @@ mod owner_tests {
 
     #[tokio::test]
     #[serial]
-    async fn unusable_restored_core_does_not_reserve_execution() -> anyhow::Result<()> {
+    async fn unusable_restored_core_clears_service_activity() -> anyhow::Result<()> {
         let owner = test_owner(90_019);
         let directory = std::env::temp_dir().join(format!("missing-core-restore-{}", std::process::id()));
         std::fs::create_dir_all(&directory)?;
@@ -597,7 +597,7 @@ mod owner_tests {
         assert!(status.service_sha256.is_empty());
         clear_active_owner().await?;
         std::fs::remove_dir_all(directory)?;
-        assert!(!occupied, "a failed restore with no core must permit Sidecar handoff");
+        assert!(!occupied, "a failed restore with no core must clear service activity");
         Ok(())
     }
 

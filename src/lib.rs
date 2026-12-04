@@ -1,8 +1,6 @@
 mod channel;
 mod core;
 #[cfg(any(feature = "client", feature = "standalone"))]
-pub mod execution;
-#[cfg(any(feature = "client", feature = "standalone"))]
 pub mod management;
 
 #[cfg(feature = "client")]

@@ -53,6 +53,10 @@ jobs:
       - name: Run all-feature Clippy
         run: cargo clippy --all-features --all-targets -- -D warnings
 
+      - name: Preserve untrusted nonempty installer directories
+        if: runner.os == 'Windows'
+        run: cargo test --features "standalone client" --lib untrusted_nonempty_installer_directory_preserves_state
+
       - name: Run cargo test
         run: cargo test --all-features
 

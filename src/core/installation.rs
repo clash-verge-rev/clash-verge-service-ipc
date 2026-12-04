@@ -17,8 +17,7 @@ pub(super) async fn inspect(
         Some(owner) => load_owner_desired_state(&owner.owner_key).await?.core_should_be_running,
         None => false,
     };
-    let core_busy =
-        recovering || core_status_snapshot().core_pid.is_some() || crate::execution::CoreExecutionGuard::is_held()?;
+    let core_busy = recovering || core_status_snapshot().core_pid.is_some();
     let hash_permit =
         hash_permit(include_service_digest || requirements.iter().any(|required| required.sha256.is_some()))?;
     let requirements = requirements.to_vec();

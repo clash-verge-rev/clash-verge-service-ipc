@@ -102,7 +102,6 @@ async fn a_new_owner_takes_over_and_the_previous_owner_becomes_inactive() -> Res
 
     assert!(!get_status(&owner_a).await?.data.context("no status")?.is_active);
     assert!(clash_verge_service_ipc::inspect_installation(&[]).await?.core_busy);
-    assert!(clash_verge_service_ipc::execution::reserve_sidecar().await.is_err());
     assert!(get_status(&owner_b).await?.data.context("no status")?.is_active);
     assert_eq!(
         stop_clash(&owner_a, &session_a).await?.code,
@@ -115,8 +114,7 @@ async fn a_new_owner_takes_over_and_the_previous_owner_becomes_inactive() -> Res
 
 #[tokio::test]
 #[serial]
-async fn installation_query_reports_global_occupancy_and_guards_handoff() -> Result<()> {
-    use clash_verge_service_ipc::execution::reserve_sidecar;
+async fn installation_query_reports_service_core_activity() -> Result<()> {
     use clash_verge_service_ipc::{CoreAvailability, CoreRequirement, inspect_installation};
     let server = start_server().await?;
     let name = format!("verge-mihomo-alpha{}", std::env::consts::EXE_SUFFIX);
@@ -150,14 +148,8 @@ async fn installation_query_reports_global_occupancy_and_guards_handoff() -> Res
     let credentials = common::owner_credentials();
     let (_, session) = start(&credentials, &"aa".repeat(32)).await?;
     assert!(inspect_installation(&[]).await?.core_busy);
-    assert!(reserve_sidecar().await.is_err());
     assert_eq!(stop_clash(&credentials, &session).await?.code, 0);
-    let sidecar = reserve_sidecar().await?;
-    assert!(inspect_installation(&[]).await?.core_busy);
-    assert!(start(&credentials, &"bb".repeat(32)).await.is_err());
-    drop(sidecar);
-    let (_, session) = start(&credentials, &"cc".repeat(32)).await?;
-    assert_eq!(stop_clash(&credentials, &session).await?.code, 0);
+    assert!(!inspect_installation(&[]).await?.core_busy);
     stop_server(server).await
 }
 

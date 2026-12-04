@@ -354,7 +354,7 @@ pub async fn set_system_proxy(
     .await
 }
 
-/// Inspects approved cores and global occupancy without exposing another owner's session.
+/// Inspects approved cores and service core activity without exposing another owner's session.
 pub async fn inspect_installation(requirements: &[crate::CoreRequirement]) -> Result<crate::InstallationStatus> {
     inspect_installation_with_digest(requirements, false).await
 }
