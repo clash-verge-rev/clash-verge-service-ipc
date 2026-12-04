@@ -1,6 +1,4 @@
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "client")]
-use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 pub const OWNER_TOKEN_FILE_NAME: &str = ".clash-verge-service-owner-token";
@@ -316,15 +314,6 @@ impl Default for WriterConfig {
         }
     }
 }
-
-#[cfg(feature = "client")]
-pub trait JsonConvert: Serialize + for<'de> Deserialize<'de> {
-    fn to_json_value(&self) -> Result<Value, serde_json::Error> {
-        serde_json::to_value(self)
-    }
-}
-#[cfg(feature = "client")]
-impl<T> JsonConvert for T where T: Serialize + for<'de> Deserialize<'de> {}
 
 #[cfg(test)]
 mod tests {

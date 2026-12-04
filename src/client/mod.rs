@@ -1,5 +1,4 @@
 use std::{
-    path::Path,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -17,11 +16,10 @@ use tokio::{sync::Mutex, task::JoinHandle};
 mod windows_identity;
 
 use crate::{
-    AuthenticatedRequest, AuthenticatedSessionRequest, IPC_AUTH_EXPECT, IPC_PATH, IpcCommand,
-    MIN_REQUIRED_SERVICE_REVISION, MacosProxyConfig, OwnerCredentials, OwnerSessionHandle, OwnerSessionProof,
-    ProtocolInfo, ProtocolVersion, ProxyApplyOutcome, RuntimeBundle, RuntimeFileOutcome, RuntimeFileRequest,
-    ServiceStatusSnapshot, StageRuntimeOutcome, StartClashRequest, WriterConfig,
-    core::structure::{JsonConvert, Response},
+    AuthenticatedRequest, AuthenticatedSessionRequest, IPC_AUTH_EXPECT, IPC_PATH, IpcCommand, MacosProxyConfig,
+    OwnerCredentials, OwnerSessionHandle, OwnerSessionProof, ProtocolInfo, ProtocolVersion, ProxyApplyOutcome,
+    RuntimeBundle, RuntimeFileOutcome, RuntimeFileRequest, ServiceStatusSnapshot, StageRuntimeOutcome,
+    StartClashRequest, WriterConfig, core::structure::Response,
 };
 
 static CLIENT_STATE: Lazy<Mutex<ClientState>> = Lazy::new(|| Mutex::new(ClientState::default()));
@@ -122,22 +120,20 @@ async fn protected_call<P, R>(
     timeout: Option<Duration>,
 ) -> Result<Response<R>>
 where
-    P: serde::Serialize + for<'de> serde::Deserialize<'de>,
+    P: serde::Serialize,
     R: for<'de> serde::Deserialize<'de>,
 {
     let client = shared_client().await?;
     let body = match session {
-        None => AuthenticatedRequest {
+        None => serde_json::to_value(AuthenticatedRequest {
             credentials: credentials.clone(),
             payload,
-        }
-        .to_json_value()?,
-        Some(session) => AuthenticatedSessionRequest {
+        })?,
+        Some(session) => serde_json::to_value(AuthenticatedSessionRequest {
             credentials: credentials.clone(),
             session: session.clone(),
             payload,
-        }
-        .to_json_value()?,
+        })?,
     };
     let path = command.as_ref();
     let request = protected(match verb {
@@ -189,7 +185,7 @@ async fn connect_with_config(c: IpcConfig) -> Result<IpcHttpClient> {
 
     #[cfg(unix)]
     {
-        if let Err(err) = Path::metadata(IPC_PATH.as_ref()) {
+        if let Err(err) = std::path::Path::metadata(IPC_PATH.as_ref()) {
             return Err(anyhow!("IPC path unavailable: {err}"));
         }
     }
@@ -224,10 +220,6 @@ async fn connect_with_config(c: IpcConfig) -> Result<IpcHttpClient> {
     Ok(client)
 }
 
-pub fn is_ipc_path_exists() -> bool {
-    Path::new(IPC_PATH).exists()
-}
-
 pub async fn get_version() -> Result<Response<ProtocolInfo>> {
     let client = shared_client().await?;
     let request = client
@@ -239,16 +231,6 @@ pub async fn get_version() -> Result<Response<ProtocolInfo>> {
 
 pub async fn get_status(credentials: &OwnerCredentials) -> Result<Response<ServiceStatusSnapshot>> {
     protected_call(Verb::Get, IpcCommand::Status, credentials, None, (), None).await
-}
-
-pub async fn is_reinstall_service_needed() -> bool {
-    is_ipc_path_exists()
-        && match get_version().await {
-            Ok(resp) => resp
-                .data
-                .is_none_or(|info| !info.supports_client(ProtocolVersion::current(), MIN_REQUIRED_SERVICE_REVISION)),
-            Err(_) => true,
-        }
 }
 
 pub async fn start_clash(
