@@ -8,7 +8,7 @@ use anyhow::Result;
 #[cfg(unix)]
 use anyhow::{Result, anyhow};
 use kode_bridge::{ClientConfig, IpcHttpClient};
-use log::{debug, warn};
+use log::debug;
 use once_cell::sync::Lazy;
 use tokio::{sync::Mutex, task::JoinHandle};
 
@@ -54,7 +54,7 @@ async fn shared_client() -> Result<Arc<IpcHttpClient>> {
         return Ok(client);
     }
     state.cached = None;
-    let client = Arc::new(connect_with_config(state.config.clone().unwrap_or_default()).await?);
+    let client = Arc::new(build_client(state.config.clone().unwrap_or_default())?);
     let retained = Arc::clone(&client);
     let keeper = tokio::spawn(async move {
         let _retained = retained;
@@ -177,10 +177,18 @@ pub async fn set_config(config: Option<IpcConfig>) {
 
 pub async fn connect() -> Result<IpcHttpClient> {
     let config = CLIENT_STATE.lock().await.config.clone().unwrap_or_default();
-    connect_with_config(config).await
+    let client = build_client(config)?;
+    let response = version_request(&client).send().await?;
+    anyhow::ensure!(response.is_success(), "IPC version probe failed: {}", response.status());
+    let version = response.json::<Response<ProtocolInfo>>()?;
+    anyhow::ensure!(
+        version.code == 0 && version.data.is_some(),
+        "Invalid IPC version response"
+    );
+    Ok(client)
 }
 
-async fn connect_with_config(c: IpcConfig) -> Result<IpcHttpClient> {
+fn build_client(c: IpcConfig) -> Result<IpcHttpClient> {
     debug!("Connecting to IPC at {}", IPC_PATH);
 
     #[cfg(unix)]
@@ -207,24 +215,18 @@ async fn connect_with_config(c: IpcConfig) -> Result<IpcHttpClient> {
         },
     )?;
 
-    if let Err(e) = client
-        .get(IpcCommand::Magic.as_ref())
-        .header(IPC_AUTH_HEADER_KEY, IPC_AUTH_EXPECT)
-        .send()
-        .await
-    {
-        warn!("Failed to connect to IPC server: {}", e);
-        return Err(anyhow::anyhow!("Failed to connect to IPC server: {}", e));
-    }
-
     Ok(client)
+}
+
+fn version_request(client: &IpcHttpClient) -> kode_bridge::HttpRequestBuilder<'_> {
+    client
+        .get(IpcCommand::GetVersion.as_ref())
+        .header(IPC_AUTH_HEADER_KEY, IPC_AUTH_EXPECT)
 }
 
 pub async fn get_version() -> Result<Response<ProtocolInfo>> {
     let client = shared_client().await?;
-    let request = client
-        .get(IpcCommand::GetVersion.as_ref())
-        .header(IPC_AUTH_HEADER_KEY, IPC_AUTH_EXPECT);
+    let request = version_request(&client);
     let response = send_cached(&client, request).await?.json::<Response<ProtocolInfo>>()?;
     Ok(response)
 }
