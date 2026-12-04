@@ -751,6 +751,7 @@ fn main() -> Result<(), Error> {
     if !options.install_service {
         return install_service_cores(&options.cores);
     }
+    let _cleanup = shared::LegacyExecutionLockCleanup;
     let group_name = resolve_service_group_name()?;
     let debug = options.debug;
     let launchd_install_plan = probe_launchd_service(debug)?;
@@ -838,6 +839,7 @@ fn main() -> Result<(), Error> {
     if !options.install_service {
         return install_service_cores(&options.cores);
     }
+    let _cleanup = shared::LegacyExecutionLockCleanup;
     let group = resolve_service_group_name()?;
     let debug = options.debug;
     let source = bundled_service_binary()?;
@@ -944,6 +946,7 @@ fn main() -> anyhow::Result<()> {
     if !options.install_service {
         return install_service_cores(&options.cores);
     }
+    let _cleanup = shared::LegacyExecutionLockCleanup;
     if options.debug {
         println!(
             "Installing service with {} explicitly requested cores",

@@ -166,7 +166,14 @@ jobs:
 
       - name: Install service (Linux)
         if: runner.os == 'Linux'
-        run: sudo target/release/clash-verge-service-install --debug
+        run: |
+          lock=/tmp/clash-verge-service.core-execution-test.lock
+          mkdir "$lock"
+          sudo target/release/clash-verge-service-install --debug
+          rmdir "$lock"
+          touch "$lock"
+          sudo target/release/clash-verge-service-install --debug
+          test ! -e "$lock"
 
       - name: Verify service (Linux)
         if: runner.os == 'Linux'
@@ -199,12 +206,22 @@ jobs:
         if: ${{ always() && runner.os == 'Linux' }}
         run: |
           if [ -x target/release/clash-verge-service-uninstall ]; then
+            lock=/tmp/clash-verge-service.core-execution-test.lock
+            touch "$lock"
             sudo target/release/clash-verge-service-uninstall --debug
+            test ! -e "$lock"
           fi
 
       - name: Install service (macOS)
         if: runner.os == 'macOS'
-        run: sudo target/release/clash-verge-service-install --debug
+        run: |
+          lock=/tmp/clash-verge-service.core-execution-test.lock
+          mkdir "$lock"
+          sudo target/release/clash-verge-service-install --debug
+          rmdir "$lock"
+          touch "$lock"
+          sudo target/release/clash-verge-service-install --debug
+          test ! -e "$lock"
 
       - name: Verify service (macOS)
         if: runner.os == 'macOS'
@@ -237,7 +254,10 @@ jobs:
         if: ${{ always() && runner.os == 'macOS' }}
         run: |
           if [ -x target/release/clash-verge-service-uninstall ]; then
+            lock=/tmp/clash-verge-service.core-execution-test.lock
+            touch "$lock"
             sudo target/release/clash-verge-service-uninstall --debug
+            test ! -e "$lock"
           fi
 
       - name: Clear service state for the native regression (macOS)
@@ -280,7 +300,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $lock = Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp/clash-verge-service.core-execution-test.lock'
+          New-Item -ItemType Directory -Path $lock
           & "$env:GITHUB_WORKSPACE\\target\\release\\clash-verge-service-install.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath $lock
+          New-Item -ItemType File -Path $lock
+          & "$env:GITHUB_WORKSPACE\\target\\release\\clash-verge-service-install.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path -LiteralPath $lock) { throw "installer retained obsolete lock" }
           Start-Sleep -Seconds 2
 
       - name: Verify service (Windows)
@@ -332,6 +360,9 @@ jobs:
             if (-not (Test-Path -LiteralPath $uninstaller)) {
               throw "service is installed but the uninstaller was not built"
             }
+            $lock = Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp/clash-verge-service.core-execution-test.lock'
+            New-Item -ItemType File -Path $lock
             & $uninstaller
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path -LiteralPath $lock) { throw "uninstaller retained obsolete lock" }
           }
