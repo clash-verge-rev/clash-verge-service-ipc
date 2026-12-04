@@ -145,13 +145,14 @@ pub async fn persist_active_owner(owner: &AuthenticatedOwner) -> Result<ActiveOw
 
 #[cfg(test)]
 pub async fn commit_active_owner_session(owner: &AuthenticatedOwner, session_token: &str) -> Result<ActiveOwnerState> {
-    commit_active_owner_start(owner, session_token, None).await
+    commit_active_owner_start(owner, session_token, None, None).await
 }
 
 pub(super) async fn commit_active_owner_start(
     owner: &AuthenticatedOwner,
     session_token: &str,
     start_request_hash: Option<String>,
+    start_proxy_outcome: Option<crate::ProxyApplyOutcome>,
 ) -> Result<ActiveOwnerState> {
     let session_token_hash = hash_session_token(session_token)?;
     let _guard = DESIRED_STATE_LOCK.lock().await;
@@ -168,7 +169,7 @@ pub(super) async fn commit_active_owner_start(
         generation: generation_state.generation,
         session_token_hash,
         start_request_hash,
-        start_proxy_outcome: None,
+        start_proxy_outcome,
         #[cfg(target_os = "macos")]
         proxy_receipt: None,
     };

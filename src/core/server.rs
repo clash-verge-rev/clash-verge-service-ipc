@@ -82,10 +82,13 @@ async fn owner_proxy_transition(
         .commit_new_owner()
         .await
         .map_err(|error| ServiceError::owner_switch_failed(format!("Failed to commit owner state: {error:#}")))?;
-    let proxy_outcome = transition
-        .apply_new_proxy()
-        .await
-        .map_err(|error| ServiceError::proxy_apply_failed(format!("Failed to apply owner proxy: {error:#}")))?;
+    let proxy_outcome = match &active.start_proxy_outcome {
+        Some(outcome) => outcome.clone(),
+        None => transition
+            .apply_new_proxy()
+            .await
+            .map_err(|error| ServiceError::proxy_apply_failed(format!("Failed to apply owner proxy: {error:#}")))?,
+    };
     Ok((active, proxy_outcome))
 }
 
@@ -164,7 +167,13 @@ impl OwnerProxyTransition for StartOwnerTransition<'_> {
         if let Err(error) = persist_owner_core_started(self.owner, clash_config).await {
             return self.rollback_commit_failure(error).await;
         }
-        match commit_active_owner_start(self.owner, self.proposed_session_token, Some(self.request_hash.clone())).await
+        match commit_active_owner_start(
+            self.owner,
+            self.proposed_session_token,
+            Some(self.request_hash.clone()),
+            self.macos_proxy.is_none().then_some(ProxyApplyOutcome::NotRequested),
+        )
+        .await
         {
             Ok(active) => {
                 self.prepared_runtime
@@ -721,12 +730,18 @@ fn create_ipc_router() -> Result<Router> {
                             "Owner session token was already used for a different or unrecorded Start request",
                         );
                     }
-                    return match &active.start_proxy_outcome {
+                    let outcome = active.start_proxy_outcome.clone().or_else(|| {
+                        start_request
+                            .macos_proxy
+                            .is_none()
+                            .then_some(ProxyApplyOutcome::NotRequested)
+                    });
+                    return match outcome {
                         Some(outcome) => ok_json(StartClashResult {
                             session: OwnerSessionHandle {
                                 generation: active.generation,
                             },
-                            proxy_outcome: outcome.clone(),
+                            proxy_outcome: outcome,
                         }),
                         None => {
                             service_unavailable("The previous Start committed ownership but did not record its result")
@@ -757,7 +772,9 @@ fn create_ipc_router() -> Result<Router> {
                     },
                     proxy_outcome,
                 };
-                if let Err(error) = persist_start_result(&mut active, result.proxy_outcome.clone()).await {
+                if active.start_proxy_outcome.is_none()
+                    && let Err(error) = persist_start_result(&mut active, result.proxy_outcome.clone()).await
+                {
                     return service_unavailable(format!("Failed to record Start result: {error:#}"));
                 }
                 ok_json(result)

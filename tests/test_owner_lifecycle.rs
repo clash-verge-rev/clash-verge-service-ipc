@@ -161,6 +161,16 @@ async fn retrying_start_keeps_the_session_and_rejects_conflicting_token_reuse() 
     let token = "71".repeat(32);
     let (first, session) = start(&credentials, &token).await?;
     let before = get_status(&credentials).await?.data.context("no status")?;
+    // Earlier versions could commit ownership before recording the no-proxy result.
+    let owner_path = clash_verge_service_ipc::service_paths()?.active_owner_path();
+    let mut owner = clash_verge_service_ipc::load_active_owner()
+        .await?
+        .context("missing active owner")?;
+    assert_eq!(
+        owner.start_proxy_outcome.take(),
+        Some(clash_verge_service_ipc::ProxyApplyOutcome::NotRequested)
+    );
+    std::fs::write(&owner_path, serde_json::to_vec(&owner)?)?;
     let (replayed, _) = start(&credentials, &token).await?;
     assert_eq!(first, replayed);
     assert_eq!(
