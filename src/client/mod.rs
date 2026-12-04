@@ -18,9 +18,9 @@ mod windows_identity;
 
 use crate::{
     AuthenticatedRequest, AuthenticatedSessionRequest, IPC_AUTH_EXPECT, IPC_PATH, IpcCommand,
-    MIN_REQUIRED_SERVICE_REVISION, MacosProxyConfig, OwnerCredentials, OwnerSessionProof, ProtocolInfo,
-    ProtocolVersion, ProxyApplyOutcome, RuntimeBundle, RuntimeFileOutcome, RuntimeFileRequest, ServiceStatusSnapshot,
-    StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig,
+    MIN_REQUIRED_SERVICE_REVISION, MacosProxyConfig, OwnerCredentials, OwnerSessionHandle, OwnerSessionProof,
+    ProtocolInfo, ProtocolVersion, ProxyApplyOutcome, RuntimeBundle, RuntimeFileOutcome, RuntimeFileRequest,
+    ServiceStatusSnapshot, StageRuntimeOutcome, StartClashRequest, WriterConfig,
     core::structure::{JsonConvert, Response},
 };
 
@@ -254,7 +254,7 @@ pub async fn is_reinstall_service_needed() -> bool {
 pub async fn start_clash(
     credentials: &OwnerCredentials,
     body: &StartClashRequest,
-) -> Result<Response<StartClashResult>> {
+) -> Result<Response<OwnerSessionHandle>> {
     protected_call(
         Verb::Post,
         IpcCommand::StartClash,
@@ -287,7 +287,7 @@ pub async fn stop_clash(credentials: &OwnerCredentials, session: &OwnerSessionPr
 }
 
 /// Stages `body` into the running core's generation without restarting it.
-/// Call only when [`ProtocolInfo::supports_runtime_staging`] is true; `RestartRequired` is a
+/// `RestartRequired` is a
 /// successful response that asks the caller to fall back to stop and start.
 pub async fn stage_runtime(
     credentials: &OwnerCredentials,
@@ -305,7 +305,7 @@ pub async fn stage_runtime(
     .await
 }
 
-/// Requires [`ProtocolInfo::supports_runtime_file_read`]; advance `offset` until `len` is reached.
+/// Advance `offset` until `len` is reached.
 pub async fn read_runtime_file(
     credentials: &OwnerCredentials,
     session: &OwnerSessionProof,

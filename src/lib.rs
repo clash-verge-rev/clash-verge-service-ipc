@@ -17,7 +17,7 @@ pub use core::{
     OwnerIdentity, OwnerSessionHandle, OwnerSessionProof, ProtocolInfo, ProtocolVersion, ProxyApplyOutcome,
     RemoteProvider, RuntimeAsset, RuntimeBundle, RuntimeFileOutcome, RuntimeFileRequest, SERVICE_PROTOCOL_HEADER,
     SESSION_TOKEN_HEX_LEN, ServiceErrorCode, ServiceLifecycleState, ServiceStatusSnapshot, StageRejection,
-    StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig, mihomo_ipc_path, owner_key,
+    StageRuntimeOutcome, StartClashRequest, WriterConfig, mihomo_ipc_path, owner_key,
 };
 pub use core::{CORE_DISPLACED_EXTENSION, CORE_STAGING_EXTENSION, OwnerPaths, ServicePaths, service_paths};
 
@@ -58,14 +58,7 @@ pub static IPC_AUTH_EXPECT: &str =
     r#"A thing of beauty is a joy for ever. Its loveliness increases; it will never pass into nothingness."#;
 
 pub static VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PROTOCOL_EPOCH: u16 = 2;
-pub const PROTOCOL_REVISION: u16 = 7;
-pub const MIN_SUPPORTED_CLIENT_REVISION: u16 = 5;
-pub const MIN_REQUIRED_SERVICE_REVISION: u16 = 7;
-/// Revision that introduced `/clash/stage-runtime`.
-/// This is a capability gate, not the minimum compatible service revision.
-pub const MIN_SERVICE_REVISION_FOR_RUNTIME_STAGING: u16 = 2;
-/// Capability revision for `/clash/runtime-file`.
-pub const MIN_SERVICE_REVISION_FOR_RUNTIME_FILE_READ: u16 = 3;
-/// Capability revision for reading core-updated geo databases through `/clash/runtime-file`.
-pub const MIN_SERVICE_REVISION_FOR_RUNTIME_GEO_READ: u16 = 6;
+pub const PROTOCOL_EPOCH: u16 = 3;
+pub const PROTOCOL_REVISION: u16 = 1;
+pub const MIN_SUPPORTED_CLIENT_REVISION: u16 = 1;
+pub const MIN_REQUIRED_SERVICE_REVISION: u16 = 1;

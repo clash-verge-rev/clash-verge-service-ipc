@@ -87,13 +87,12 @@ async fn core_watchdog_stops_a_bounded_crash_loop() -> Result<()> {
                 core_path: common::test_bin_path("crash_binary").to_string_lossy().into_owned(),
             },
             proposed_session_token: token.clone(),
-            macos_proxy: None,
         },
     )
     .await?;
     anyhow::ensure!(response.code == 0, "{}", response.message);
     let session = OwnerSessionProof {
-        generation: response.data.context("start omitted its result")?.session.generation,
+        generation: response.data.context("start omitted its result")?.generation,
         token,
     };
 
@@ -138,12 +137,11 @@ async fn desired_restore_recreates_the_volatile_owner_ipc_directory() -> Result<
                 core_path: common::test_bin_path("mock_binary").to_string_lossy().into_owned(),
             },
             proposed_session_token: token.clone(),
-            macos_proxy: None,
         },
     )
     .await?;
     anyhow::ensure!(response.code == 0, "{}", response.message);
-    let generation = response.data.context("no start result")?.session.generation;
+    let generation = response.data.context("no start result")?.generation;
     let before = get_status(&credentials).await?.data.context("no status")?.core_pid;
     stop_server(server).await?;
     let desired_path = clash_verge_service_ipc::service_paths()?
@@ -286,7 +284,6 @@ async fn status_and_logs_do_not_wait_for_another_owners_start() -> Result<()> {
             core_path: common::test_bin_path("crash_binary").to_string_lossy().into_owned(),
         },
         proposed_session_token: "94".repeat(32),
-        macos_proxy: None,
     };
     let first = start_clash(&a, &request).await?;
     anyhow::ensure!(first.code == 0, "{}", first.message);
@@ -313,7 +310,7 @@ async fn status_and_logs_do_not_wait_for_another_owners_start() -> Result<()> {
     let started = start.await??;
     anyhow::ensure!(started.code == 0, "{}", started.message);
     let session = OwnerSessionProof {
-        generation: started.data.context("no start result")?.session.generation,
+        generation: started.data.context("no start result")?.generation,
         token: "95".repeat(32),
     };
     let new_owner_status = get_status(&b).await?.data.context("no new owner status")?;
@@ -354,7 +351,6 @@ async fn cancelled_start_is_owned_until_shutdown_finishes_and_reaps_the_core() -
             core_path: common::test_bin_path("mock_binary").to_string_lossy().into_owned(),
         },
         proposed_session_token: "96".repeat(32),
-        macos_proxy: None,
     };
     let caller_credentials = credentials.clone();
     let caller = tokio::spawn(async move { start_clash(&caller_credentials, &request).await });

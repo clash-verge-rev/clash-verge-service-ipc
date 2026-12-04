@@ -1,10 +1,6 @@
+use crate::core::paths::service_paths;
 use crate::core::runtime_generation::approved_core_copy;
 use crate::core::trusted_core_location::require_trusted_core_location;
-use crate::core::{
-    desired::{load_active_owner, load_owner_desired_state},
-    manager::core_status_snapshot,
-    paths::service_paths,
-};
 use crate::{CoreAvailability, CoreInspection, CoreRequirement, InstallationStatus, ProtocolInfo};
 use std::path::Path;
 
@@ -13,11 +9,6 @@ pub(super) async fn inspect(
     include_service_digest: bool,
 ) -> anyhow::Result<InstallationStatus> {
     anyhow::ensure!(requirements.len() <= 2, "at most two cores can be inspected");
-    let recovering = match load_active_owner().await? {
-        Some(owner) => load_owner_desired_state(&owner.owner_key).await?.core_should_be_running,
-        None => false,
-    };
-    let core_busy = recovering || core_status_snapshot().core_pid.is_some();
     let hash_permit =
         hash_permit(include_service_digest || requirements.iter().any(|required| required.sha256.is_some()))?;
     let requirements = requirements.to_vec();
@@ -42,7 +33,6 @@ pub(super) async fn inspect(
             },
             protocol: ProtocolInfo::current(),
             cores,
-            core_busy,
         })
     })
     .await?

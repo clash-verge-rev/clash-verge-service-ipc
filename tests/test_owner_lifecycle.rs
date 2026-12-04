@@ -4,8 +4,8 @@ mod common;
 
 use anyhow::{Context as _, Result};
 use clash_verge_service_ipc::{
-    IpcCommand, OwnerCredentials, OwnerSessionProof, RuntimeBundle, ServiceErrorCode, StartClashRequest,
-    StartClashResult, connect, get_status, start_clash, stop_clash,
+    IpcCommand, OwnerCredentials, OwnerSessionHandle, OwnerSessionProof, RuntimeBundle, ServiceErrorCode,
+    StartClashRequest, connect, get_status, start_clash, stop_clash,
 };
 use common::{start_server, stop_server};
 use serde::Deserialize;
@@ -25,20 +25,19 @@ fn runtime_bundle() -> RuntimeBundle {
     }
 }
 
-async fn start(credentials: &OwnerCredentials, token: &str) -> Result<(StartClashResult, OwnerSessionProof)> {
+async fn start(credentials: &OwnerCredentials, token: &str) -> Result<(OwnerSessionHandle, OwnerSessionProof)> {
     let response = start_clash(
         credentials,
         &StartClashRequest {
             runtime: runtime_bundle(),
             proposed_session_token: token.to_owned(),
-            macos_proxy: None,
         },
     )
     .await?;
     anyhow::ensure!(response.code == 0, "{}", response.message);
     let result = response.data.context("start omitted its result")?;
     let session = OwnerSessionProof {
-        generation: result.session.generation,
+        generation: result.generation,
         token: token.to_owned(),
     };
     Ok((result, session))
@@ -48,15 +47,26 @@ async fn start(credentials: &OwnerCredentials, token: &str) -> Result<(StartClas
 #[serial]
 async fn protocol_mismatch_is_rejected_before_payload_deserialization() -> Result<()> {
     let server = start_server().await?;
-    let response = connect()
-        .await?
-        .post(IpcCommand::StartClash.as_ref())
-        .json_body(&serde_json::Value::String("invalid request".to_owned()))
-        .send()
-        .await?
-        .json::<WireResponse>()?;
-
-    assert_eq!(response.code, ServiceErrorCode::ProtocolMismatch as u16);
+    let client = connect().await?;
+    for protocol in [None, Some("2.6"), Some("2.7"), Some("2.8")] {
+        for command in [IpcCommand::StartClash, IpcCommand::InspectInstallation] {
+            let mut request = client.post(command.as_ref());
+            if let Some(header) = protocol {
+                request = request.header(clash_verge_service_ipc::SERVICE_PROTOCOL_HEADER, header);
+            }
+            let response = request
+                .header("X-IPC-Magic", clash_verge_service_ipc::IPC_AUTH_EXPECT)
+                .json_body(&serde_json::Value::Null)
+                .send()
+                .await?
+                .json::<WireResponse>()?;
+            assert_eq!(
+                response.code,
+                ServiceErrorCode::ProtocolMismatch as u16,
+                "{protocol:?} {command:?}"
+            );
+        }
+    }
     stop_server(server).await
 }
 
@@ -69,7 +79,20 @@ async fn restarting_an_owner_invalidates_the_previous_session() -> Result<()> {
     let (first, first_session) = start(&credentials, &"11".repeat(32)).await?;
     let (second, second_session) = start(&credentials, &"22".repeat(32)).await?;
 
-    assert!(second.session.generation > first.session.generation);
+    assert!(second.generation > first.generation);
+    let proxy = clash_verge_service_ipc::MacosProxyConfig::Disabled;
+    assert_eq!(
+        clash_verge_service_ipc::set_system_proxy(&credentials, &first_session, &proxy)
+            .await?
+            .code,
+        ServiceErrorCode::StaleOwnerSession as u16
+    );
+    assert_eq!(
+        clash_verge_service_ipc::set_system_proxy(&credentials, &second_session, &proxy)
+            .await?
+            .data,
+        Some(clash_verge_service_ipc::ProxyApplyOutcome::Applied)
+    );
     assert_eq!(
         stop_clash(&credentials, &first_session).await?.code,
         ServiceErrorCode::StaleOwnerSession as u16
@@ -101,7 +124,6 @@ async fn a_new_owner_takes_over_and_the_previous_owner_becomes_inactive() -> Res
     let (_, session_b) = start(&owner_b, &"44".repeat(32)).await?;
 
     assert!(!get_status(&owner_a).await?.data.context("no status")?.is_active);
-    assert!(clash_verge_service_ipc::inspect_installation(&[]).await?.core_busy);
     assert!(get_status(&owner_b).await?.data.context("no status")?.is_active);
     assert_eq!(
         stop_clash(&owner_a, &session_a).await?.code,
@@ -114,7 +136,7 @@ async fn a_new_owner_takes_over_and_the_previous_owner_becomes_inactive() -> Res
 
 #[tokio::test]
 #[serial]
-async fn installation_query_reports_service_core_activity() -> Result<()> {
+async fn installation_query_reports_approved_core_artifacts() -> Result<()> {
     use clash_verge_service_ipc::{CoreAvailability, CoreRequirement, inspect_installation};
     let server = start_server().await?;
     let name = format!("verge-mihomo-alpha{}", std::env::consts::EXE_SUFFIX);
@@ -145,11 +167,6 @@ async fn installation_query_reports_service_core_activity() -> Result<()> {
         std::fs::remove_file(&core)?;
     }
 
-    let credentials = common::owner_credentials();
-    let (_, session) = start(&credentials, &"aa".repeat(32)).await?;
-    assert!(inspect_installation(&[]).await?.core_busy);
-    assert_eq!(stop_clash(&credentials, &session).await?.code, 0);
-    assert!(!inspect_installation(&[]).await?.core_busy);
     stop_server(server).await
 }
 
@@ -161,15 +178,10 @@ async fn retrying_start_keeps_the_session_and_rejects_conflicting_token_reuse() 
     let token = "71".repeat(32);
     let (first, session) = start(&credentials, &token).await?;
     let before = get_status(&credentials).await?.data.context("no status")?;
-    // Earlier versions could commit ownership before recording the no-proxy result.
     let owner_path = clash_verge_service_ipc::service_paths()?.active_owner_path();
-    let mut owner = clash_verge_service_ipc::load_active_owner()
-        .await?
-        .context("missing active owner")?;
-    assert_eq!(
-        owner.start_proxy_outcome.take(),
-        Some(clash_verge_service_ipc::ProxyApplyOutcome::NotRequested)
-    );
+    let mut owner: serde_json::Value = serde_json::from_slice(&std::fs::read(&owner_path)?)?;
+    assert!(owner.get("start_proxy_outcome").is_none());
+    owner["start_proxy_outcome"] = serde_json::json!({"status": "not_requested"});
     std::fs::write(&owner_path, serde_json::to_vec(&owner)?)?;
     let (replayed, _) = start(&credentials, &token).await?;
     assert_eq!(first, replayed);
@@ -185,7 +197,6 @@ async fn retrying_start_keeps_the_session_and_rejects_conflicting_token_reuse() 
             &StartClashRequest {
                 runtime: changed,
                 proposed_session_token: token,
-                macos_proxy: None,
             }
         )
         .await?
@@ -215,7 +226,6 @@ async fn start_replay_after_client_disconnect_does_not_replace_the_committed_cor
     let request = StartClashRequest {
         runtime: runtime_bundle(),
         proposed_session_token: token.clone(),
-        macos_proxy: None,
     };
     let body = serde_json::to_vec(&clash_verge_service_ipc::AuthenticatedRequest {
         credentials: credentials.clone(),
@@ -243,7 +253,7 @@ async fn start_replay_after_client_disconnect_does_not_replace_the_committed_cor
     let before = get_status(&credentials).await?.data.context("no status")?;
     let response = start_clash(&credentials, &request).await?;
     anyhow::ensure!(response.code == 0, "{}", response.message);
-    let generation = response.data.context("no start result")?.session.generation;
+    let generation = response.data.context("no start result")?.generation;
     assert_eq!(before.active_generation, Some(generation));
     assert_eq!(
         get_status(&credentials).await?.data.context("no status")?.core_pid,

@@ -4,7 +4,7 @@ use crate::core::auth::{
 use crate::core::desired::{
     ActiveOwnerState, clear_active_owner, commit_active_owner_start, ensure_owner_read_fence, load_active_owner,
     persist_owner_core_started, persist_owner_core_stopped, persist_owner_core_stopped_by_key,
-    persist_owner_writer_config, persist_start_result,
+    persist_owner_writer_config,
 };
 use crate::core::logger::{LOG_RING, flush_writer, set_or_update_writer};
 use crate::core::manager::{CORE_IPC_READY_TIMEOUT, CORE_MANAGER, CORE_OUTPUT_DRAIN_TIMEOUT};
@@ -17,7 +17,7 @@ use crate::core::validate_proxy_config;
 use crate::{
     AuthenticatedRequest, AuthenticatedSessionRequest, IpcCommand, MIN_SUPPORTED_CLIENT_REVISION, MacosProxyConfig,
     OwnerSessionHandle, ProtocolInfo, ProtocolVersion, ProxyApplyOutcome, RuntimeBundle, RuntimeFileRequest,
-    SERVICE_PROTOCOL_HEADER, StartClashRequest, StartClashResult, WriterConfig,
+    SERVICE_PROTOCOL_HEADER, StartClashRequest, WriterConfig,
 };
 use anyhow::{Context as _, Result as AnyResult, anyhow};
 use http::StatusCode;
@@ -52,12 +52,11 @@ trait OwnerProxyTransition {
     async fn stop_previous_core(&mut self) -> AnyResult<()>;
     async fn start_new_core(&mut self) -> AnyResult<()>;
     async fn commit_new_owner(&mut self) -> AnyResult<ActiveOwnerState>;
-    async fn apply_new_proxy(&mut self) -> AnyResult<crate::ProxyApplyOutcome>;
 }
 
 async fn owner_proxy_transition(
     transition: &mut impl OwnerProxyTransition,
-) -> std::result::Result<(ActiveOwnerState, crate::ProxyApplyOutcome), ServiceError> {
+) -> std::result::Result<ActiveOwnerState, ServiceError> {
     if let Err(clear_error) = transition.clear_previous_proxy().await {
         let compensation = transition.compensate_direct().await;
         let message = match compensation {
@@ -78,18 +77,10 @@ async fn owner_proxy_transition(
         .start_new_core()
         .await
         .map_err(|error| ServiceError::owner_switch_failed(format!("Failed to start owner core: {error:#}")))?;
-    let active = transition
+    transition
         .commit_new_owner()
         .await
-        .map_err(|error| ServiceError::owner_switch_failed(format!("Failed to commit owner state: {error:#}")))?;
-    let proxy_outcome = match &active.start_proxy_outcome {
-        Some(outcome) => outcome.clone(),
-        None => transition
-            .apply_new_proxy()
-            .await
-            .map_err(|error| ServiceError::proxy_apply_failed(format!("Failed to apply owner proxy: {error:#}")))?,
-    };
-    Ok((active, proxy_outcome))
+        .map_err(|error| ServiceError::owner_switch_failed(format!("Failed to commit owner state: {error:#}")))
 }
 
 /// When a handler's stop must reach SIGKILL so `reserve` still fits before the handler timeout.
@@ -104,7 +95,6 @@ struct StartOwnerTransition<'a> {
     prepared_runtime: Option<PreparedRuntime>,
     proposed_session_token: &'a str,
     request_hash: String,
-    macos_proxy: Option<&'a MacosProxyConfig>,
 }
 
 impl OwnerProxyTransition for StartOwnerTransition<'_> {
@@ -167,13 +157,7 @@ impl OwnerProxyTransition for StartOwnerTransition<'_> {
         if let Err(error) = persist_owner_core_started(self.owner, clash_config).await {
             return self.rollback_commit_failure(error).await;
         }
-        match commit_active_owner_start(
-            self.owner,
-            self.proposed_session_token,
-            Some(self.request_hash.clone()),
-            self.macos_proxy.is_none().then_some(ProxyApplyOutcome::NotRequested),
-        )
-        .await
+        match commit_active_owner_start(self.owner, self.proposed_session_token, Some(self.request_hash.clone())).await
         {
             Ok(active) => {
                 self.prepared_runtime
@@ -184,10 +168,6 @@ impl OwnerProxyTransition for StartOwnerTransition<'_> {
             }
             Err(error) => self.rollback_commit_failure(error).await,
         }
-    }
-
-    async fn apply_new_proxy(&mut self) -> AnyResult<ProxyApplyOutcome> {
-        apply_service_proxy_or_direct(self.macos_proxy).await
     }
 }
 
@@ -209,7 +189,7 @@ async fn clear_service_proxy() -> AnyResult<()> {
     proxy.clear().await
 }
 
-async fn apply_service_proxy_or_direct(config: Option<&MacosProxyConfig>) -> AnyResult<ProxyApplyOutcome> {
+async fn apply_service_proxy_or_direct(config: &MacosProxyConfig) -> AnyResult<ProxyApplyOutcome> {
     let proxy = CORE_MANAGER.lock().await.proxy_scope();
     proxy.apply(config).await
 }
@@ -700,11 +680,6 @@ fn create_ipc_router() -> Result<Router> {
                 Ok(hash) => hash,
                 Err(_) => return bad_request("Invalid proposed owner session token"),
             };
-            if let Some(proxy) = start_request.macos_proxy.as_ref()
-                && let Err(error) = validate_proxy_config(proxy)
-            {
-                return service_error(ServiceError::invalid_proxy_config(error.to_string()));
-            }
             run_owner_mutation(async move {
                 let handler_deadline = Instant::now() + IPC_HANDLER_TIMEOUT;
                 let previous_owner = match load_active_owner().await {
@@ -730,23 +705,9 @@ fn create_ipc_router() -> Result<Router> {
                             "Owner session token was already used for a different or unrecorded Start request",
                         );
                     }
-                    let outcome = active.start_proxy_outcome.clone().or_else(|| {
-                        start_request
-                            .macos_proxy
-                            .is_none()
-                            .then_some(ProxyApplyOutcome::NotRequested)
+                    return ok_json(OwnerSessionHandle {
+                        generation: active.generation,
                     });
-                    return match outcome {
-                        Some(outcome) => ok_json(StartClashResult {
-                            session: OwnerSessionHandle {
-                                generation: active.generation,
-                            },
-                            proxy_outcome: outcome,
-                        }),
-                        None => {
-                            service_unavailable("The previous Start committed ownership but did not record its result")
-                        }
-                    };
                 }
                 let prepared_runtime = match prepare_runtime(&owner, &start_request.runtime).await {
                     Ok(prepared) => prepared,
@@ -759,25 +720,15 @@ fn create_ipc_router() -> Result<Router> {
                     prepared_runtime: Some(prepared_runtime),
                     proposed_session_token: &start_request.proposed_session_token,
                     request_hash,
-                    macos_proxy: start_request.macos_proxy.as_ref(),
                 };
-                let (mut active, proxy_outcome) = match owner_proxy_transition(&mut transition).await {
+                let active = match owner_proxy_transition(&mut transition).await {
                     Ok(result) => result,
                     Err(error) => return service_error(error),
                 };
                 info!("Core started successfully");
-                let result = StartClashResult {
-                    session: OwnerSessionHandle {
-                        generation: active.generation,
-                    },
-                    proxy_outcome,
-                };
-                if active.start_proxy_outcome.is_none()
-                    && let Err(error) = persist_start_result(&mut active, result.proxy_outcome.clone()).await
-                {
-                    return service_unavailable(format!("Failed to record Start result: {error:#}"));
-                }
-                ok_json(result)
+                ok_json(OwnerSessionHandle {
+                    generation: active.generation,
+                })
             })
             .await
         })
@@ -938,7 +889,7 @@ fn create_ipc_router() -> Result<Router> {
                 if let Err(error) = validate_proxy_config(&request.payload) {
                     return service_error(ServiceError::invalid_proxy_config(error.to_string()));
                 }
-                match apply_service_proxy_or_direct(Some(&request.payload)).await {
+                match apply_service_proxy_or_direct(&request.payload).await {
                     Ok(outcome) => ok_json(outcome),
                     Err(error) => service_error(ServiceError::proxy_apply_failed(error.to_string())),
                 }
@@ -1091,7 +1042,7 @@ mod owner_lifecycle_tests {
     use crate::core::desired::{
         ActiveOwnerState, clear_active_owner, commit_active_owner_session, persist_active_owner,
     };
-    use crate::{OwnerIdentity, OwnerSessionProof, ProxyApplyOutcome};
+    use crate::{OwnerIdentity, OwnerSessionProof};
     use serial_test::serial;
 
     #[tokio::test]
@@ -1213,7 +1164,6 @@ mod owner_lifecycle_tests {
         next_owner: ActiveOwnerState,
         clear_fails: bool,
         stop_fails: bool,
-        apply_falls_back: bool,
     }
 
     impl OwnerProxyTransition for RecordingTransition {
@@ -1250,17 +1200,6 @@ mod owner_lifecycle_tests {
             self.active_owner = self.next_owner.clone();
             Ok(self.active_owner.clone())
         }
-
-        async fn apply_new_proxy(&mut self) -> anyhow::Result<ProxyApplyOutcome> {
-            self.events.push("apply_b");
-            if self.apply_falls_back {
-                self.events.push("compensate_direct");
-                return Ok(ProxyApplyOutcome::DirectFallback {
-                    message: "apply failed".to_owned(),
-                });
-            }
-            Ok(ProxyApplyOutcome::Applied)
-        }
     }
 
     fn recording_transition() -> RecordingTransition {
@@ -1271,7 +1210,6 @@ mod owner_lifecycle_tests {
             next_owner: ActiveOwnerState::from(&owner(96_002)),
             clear_fails: false,
             stop_fails: false,
-            apply_falls_back: false,
         }
     }
 
@@ -1279,15 +1217,11 @@ mod owner_lifecycle_tests {
     async fn owner_proxy_transition_successful_takeover_has_exact_order() -> anyhow::Result<()> {
         let mut transition = recording_transition();
 
-        let (_, outcome) = owner_proxy_transition(&mut transition).await?;
+        owner_proxy_transition(&mut transition).await?;
 
-        assert_eq!(
-            transition.events,
-            ["clear_proxy", "stop_a", "start_b", "commit_b", "apply_b"]
-        );
+        assert_eq!(transition.events, ["clear_proxy", "stop_a", "start_b", "commit_b"]);
         assert_eq!(transition.active_owner.owner_key, "96002");
         assert_eq!(transition.running_pid, 202);
-        assert_eq!(outcome, ProxyApplyOutcome::Applied);
         Ok(())
     }
 
@@ -1319,25 +1253,6 @@ mod owner_lifecycle_tests {
         assert_eq!(transition.events, ["clear_proxy", "stop_a"]);
         assert_eq!(transition.active_owner.owner_key, "96001");
         assert_eq!(transition.running_pid, 101);
-    }
-
-    #[tokio::test]
-    async fn owner_proxy_transition_apply_failure_keeps_new_owner_and_core() -> anyhow::Result<()> {
-        let mut transition = recording_transition();
-        transition.apply_falls_back = true;
-
-        let (active, outcome) = owner_proxy_transition(&mut transition).await?;
-
-        assert_eq!(active.owner_key, "96002");
-        assert_eq!(transition.active_owner.owner_key, "96002");
-        assert_eq!(transition.running_pid, 202);
-        assert_eq!(
-            outcome,
-            ProxyApplyOutcome::DirectFallback {
-                message: "apply failed".to_owned(),
-            }
-        );
-        Ok(())
     }
 
     #[test]

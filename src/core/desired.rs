@@ -39,8 +39,6 @@ pub struct ActiveOwnerState {
     pub session_token_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_request_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_proxy_outcome: Option<crate::ProxyApplyOutcome>,
     #[cfg(target_os = "macos")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_receipt: Option<sysproxy::PrivilegedProxyReceipt>,
@@ -71,7 +69,6 @@ impl From<&AuthenticatedOwner> for ActiveOwnerState {
             generation: 0,
             session_token_hash: String::new(),
             start_request_hash: None,
-            start_proxy_outcome: None,
             #[cfg(target_os = "macos")]
             proxy_receipt: None,
         }
@@ -145,14 +142,13 @@ pub async fn persist_active_owner(owner: &AuthenticatedOwner) -> Result<ActiveOw
 
 #[cfg(test)]
 pub async fn commit_active_owner_session(owner: &AuthenticatedOwner, session_token: &str) -> Result<ActiveOwnerState> {
-    commit_active_owner_start(owner, session_token, None, None).await
+    commit_active_owner_start(owner, session_token, None).await
 }
 
 pub(super) async fn commit_active_owner_start(
     owner: &AuthenticatedOwner,
     session_token: &str,
     start_request_hash: Option<String>,
-    start_proxy_outcome: Option<crate::ProxyApplyOutcome>,
 ) -> Result<ActiveOwnerState> {
     let session_token_hash = hash_session_token(session_token)?;
     let _guard = DESIRED_STATE_LOCK.lock().await;
@@ -169,7 +165,6 @@ pub(super) async fn commit_active_owner_start(
         generation: generation_state.generation,
         session_token_hash,
         start_request_hash,
-        start_proxy_outcome,
         #[cfg(target_os = "macos")]
         proxy_receipt: None,
     };
@@ -177,21 +172,7 @@ pub(super) async fn commit_active_owner_start(
     Ok(state)
 }
 
-pub(super) async fn persist_start_result(
-    active: &mut ActiveOwnerState,
-    outcome: crate::ProxyApplyOutcome,
-) -> Result<()> {
-    let _guard = DESIRED_STATE_LOCK.lock().await;
-    let mut current = load_active_owner()
-        .await?
-        .context("active owner disappeared before Start result commit")?;
-    ensure_same_session(active, &current)?;
-    current.start_proxy_outcome = Some(outcome);
-    write_json_atomic(&service_paths()?.active_owner_path(), &current).await?;
-    *active = current;
-    Ok(())
-}
-
+#[cfg(all(target_os = "macos", any(not(feature = "test"), test)))]
 fn ensure_same_session(expected: &ActiveOwnerState, current: &ActiveOwnerState) -> Result<()> {
     anyhow::ensure!(
         expected.owner_key == current.owner_key
@@ -540,18 +521,15 @@ mod owner_tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     #[serial_test::serial]
-    async fn proxy_receipt_commit_preserves_start_result_and_rejects_displaced_owner() -> anyhow::Result<()> {
+    async fn proxy_receipt_commit_rejects_displaced_owner() -> anyhow::Result<()> {
         use super::*;
         let owner = test_owner(91_501);
-        let mut active = commit_active_owner_session(&owner, &"71".repeat(32)).await?;
-        let receipt = serde_json::from_value(serde_json::json!({
+        let active = commit_active_owner_session(&owner, &"71".repeat(32)).await?;
+        let receipt: sysproxy::PrivilegedProxyReceipt = serde_json::from_value(serde_json::json!({
             "service_id": "isolated-fixture-only", "states": [vec![serde_json::Value::Null; 12]],
         }))?;
-        persist_proxy_receipt(&active, Some(receipt)).await?;
-        persist_start_result(&mut active, crate::ProxyApplyOutcome::Applied).await?;
-        assert!(active.proxy_receipt.is_some());
-        let restored = load_active_owner().await?.unwrap();
-        assert_eq!(restored.proxy_receipt, active.proxy_receipt);
+        persist_proxy_receipt(&active, Some(receipt.clone())).await?;
+        assert_eq!(load_active_owner().await?.unwrap().proxy_receipt, Some(receipt));
         let newer = commit_active_owner_session(&owner, &"72".repeat(32)).await?;
         assert!(persist_proxy_receipt(&active, None).await.is_err());
         assert_eq!(load_active_owner().await?.unwrap().generation, newer.generation);
@@ -591,14 +569,11 @@ mod owner_tests {
         };
         persist_owner_core_started(&owner, &config).await?;
         persist_active_owner(&owner).await?;
-        assert!(crate::core::installation::inspect(&[], false).await?.core_busy);
+        assert!(load_owner_desired_state(&owner.key).await?.core_should_be_running);
         tokio::time::timeout(std::time::Duration::from_secs(3), super::restore_desired_state()).await??;
-        let status = crate::core::installation::inspect(&[], false).await?;
-        let occupied = status.core_busy;
-        assert!(status.service_sha256.is_empty());
+        assert!(!load_owner_desired_state(&owner.key).await?.core_should_be_running);
         clear_active_owner().await?;
         std::fs::remove_dir_all(directory)?;
-        assert!(!occupied, "a failed restore with no core must clear service activity");
         Ok(())
     }
 
