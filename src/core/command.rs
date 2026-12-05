@@ -25,6 +25,14 @@ pub enum IpcCommand {
     ReadRuntimeFile,
     #[strum(serialize = "/system-proxy")]
     SetSystemProxy,
+    #[strum(serialize = "/helper/start")]
+    StartHelper,
+    #[strum(serialize = "/helper/status")]
+    HelperStatus,
+    #[strum(serialize = "/helper/stop")]
+    StopHelper,
+    #[strum(serialize = "/helper/logs")]
+    HelperLogs,
     #[strum(serialize = "/writer")]
     UpdateWriter,
     #[strum(serialize = "/magic")]

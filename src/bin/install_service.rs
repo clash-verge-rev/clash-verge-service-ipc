@@ -238,16 +238,34 @@ struct CoreInstallRequest {
     sha256: Option<[u8; 32]>,
 }
 
+/// One file of an allowlisted helper, published into that helper's own directory.
+struct HelperInstallRequest {
+    helper: String,
+    source: PathBuf,
+    file_name: std::ffi::OsString,
+    sha256: Option<[u8; 32]>,
+}
+
+/// The request `--sha256` attests to; the flag must follow the path it belongs to.
+#[derive(Clone, Copy)]
+enum PendingTarget {
+    Core(usize),
+    Helper(usize),
+}
+
 struct InstallOptions {
     install_service: bool,
     #[cfg(windows)]
     ensure_service: bool,
     cores: Vec<CoreInstallRequest>,
+    helpers: Vec<HelperInstallRequest>,
     debug: bool,
 }
 
 fn parse_install_arguments(arguments: impl Iterator<Item = std::ffi::OsString>) -> Result<InstallOptions, Error> {
     let mut requested: Vec<CoreInstallRequest> = Vec::new();
+    let mut helpers: Vec<HelperInstallRequest> = Vec::new();
+    let mut pending: Option<PendingTarget> = None;
     let mut install_service = false;
     #[cfg(windows)]
     let mut ensure_service = false;
@@ -266,16 +284,50 @@ fn parse_install_arguments(arguments: impl Iterator<Item = std::ffi::OsString>) 
                 name,
                 sha256: None,
             });
+            pending = Some(PendingTarget::Core(requested.len() - 1));
+        } else if argument == "--install-helper" {
+            let helper = arguments.next().context("--install-helper requires a helper name")?;
+            let helper = helper
+                .to_str()
+                .context("--install-helper name is not valid UTF-8")?
+                .to_owned();
+            let value = arguments.next().context("--install-helper requires a path")?;
+            let source = PathBuf::from(value);
+            let file_name = source
+                .file_name()
+                .context("--install-helper path has no file name")?
+                .to_owned();
+            helpers.push(HelperInstallRequest {
+                helper,
+                source,
+                file_name,
+                sha256: None,
+            });
+            pending = Some(PendingTarget::Helper(helpers.len() - 1));
         } else if argument == "--sha256" {
             let value = arguments.next().context("--sha256 requires a hex digest")?;
             let value = value.to_str().context("--sha256 digest is not valid UTF-8")?;
-            let request = requested
-                .last_mut()
-                .context("--sha256 must follow the --install-core path it attests")?;
-            if request.sha256.is_some() {
-                bail!("--sha256 was given twice for {:?}", request.source);
-            }
-            request.sha256 = Some(parse_sha256_hex(value)?);
+            let digest = parse_sha256_hex(value)?;
+            let attested = match pending {
+                Some(PendingTarget::Core(index)) => {
+                    let request = &mut requested[index];
+                    if request.sha256.is_some() {
+                        bail!("--sha256 was given twice for {:?}", request.source);
+                    }
+                    request.sha256 = Some(digest);
+                    request.source.clone()
+                }
+                Some(PendingTarget::Helper(index)) => {
+                    let request = &mut helpers[index];
+                    if request.sha256.is_some() {
+                        bail!("--sha256 was given twice for {:?}", request.source);
+                    }
+                    request.sha256 = Some(digest);
+                    request.source.clone()
+                }
+                None => bail!("--sha256 must follow the --install-core or --install-helper path it attests"),
+            };
+            debug_assert!(!attested.as_os_str().is_empty());
         } else if argument == "--install-service" {
             install_service = true;
         } else if argument == "--ensure-service" {
@@ -293,10 +345,11 @@ fn parse_install_arguments(arguments: impl Iterator<Item = std::ffi::OsString>) 
         }
     }
     Ok(InstallOptions {
-        install_service: install_service || requested.is_empty(),
+        install_service: install_service || (requested.is_empty() && helpers.is_empty()),
         #[cfg(windows)]
         ensure_service,
         cores: requested,
+        helpers,
         debug,
     })
 }
@@ -389,6 +442,52 @@ fn publish_requested_cores(cores: &Path, requested: &[CoreInstallRequest]) -> Re
         .collect()
 }
 
+/// Validates helper files against this build's allowlist before anything is published.
+fn prepare_requested_helpers(requested: &mut [HelperInstallRequest]) -> Result<(), Error> {
+    for request in requested {
+        let entry = clash_verge_service_ipc::helper_allowlist_entry(&request.helper).with_context(|| {
+            format!(
+                "helper {:?} is not allowlisted by this build; refusing to publish it",
+                request.helper
+            )
+        })?;
+        let file = request
+            .file_name
+            .to_str()
+            .context("helper file name is not valid UTF-8")?;
+        if !entry.files.iter().any(|allowed| allowed.eq_ignore_ascii_case(file)) {
+            bail!("helper {:?} does not ship {file:?}", request.helper);
+        }
+        if request.sha256.is_none() {
+            request.source =
+                clash_verge_service_ipc::require_trusted_core_source(&request.source).with_context(|| {
+                    format!(
+                        "helper source {:?} sits where unprivileged accounts can write; pass --sha256 <digest> so \
+                         the copy can be verified",
+                        request.source
+                    )
+                })?;
+        }
+        validate_core_candidate(&request.source, &request.file_name, request.sha256.as_ref())?;
+    }
+    Ok(())
+}
+
+/// Publishes approved helper files. Each file is attested on its own, and the service refuses to
+/// run a helper until every file it loads is present, so a partial set cannot be executed.
+fn install_requested_helpers(requested: &[HelperInstallRequest]) -> Result<(), Error> {
+    for request in requested {
+        let directory = clash_verge_service_ipc::prepare_helper_install_directory(&request.helper)?;
+        let installed = install_core(&request.source, &directory, &request.file_name, request.sha256.as_ref())?;
+        println!("Installed helper {} {}", request.helper, installed.display());
+    }
+    Ok(())
+}
+
+fn install_requested(cores: &[CoreInstallRequest], helpers: &[HelperInstallRequest]) -> Result<(), Error> {
+    install_service_cores(cores)?;
+    install_requested_helpers(helpers)
+}
 fn install_service_cores(requested: &[CoreInstallRequest]) -> Result<(), Error> {
     if requested.is_empty() {
         return install_bundled_cores();
@@ -748,8 +847,9 @@ fn main() -> Result<(), Error> {
     let mut options = parse_install_arguments(std::env::args_os().skip(1))?;
     let _gate = enter_repair_gate()?;
     prepare_requested_cores(&mut options.cores)?;
+    prepare_requested_helpers(&mut options.helpers)?;
     if !options.install_service {
-        return install_service_cores(&options.cores);
+        return install_requested(&options.cores, &options.helpers);
     }
     let group_name = resolve_service_group_name()?;
     let debug = options.debug;
@@ -795,7 +895,7 @@ fn main() -> Result<(), Error> {
     }
     shared::repair_active_owner_state()?;
     // Staged where the service is already down, so a core it was running no longer holds its file.
-    install_service_cores(&options.cores)?;
+    install_requested(&options.cores, &options.helpers)?;
     publish_staged_binary(&staged, &target_binary_path)?;
     std::fs::write(&info_plist_path, info_plist_content)
         .with_context(|| format!("failed to write Info.plist {info_plist_path:?}"))?;
@@ -835,8 +935,9 @@ fn main() -> Result<(), Error> {
     let mut options = parse_install_arguments(std::env::args_os().skip(1))?;
     let _gate = enter_repair_gate()?;
     prepare_requested_cores(&mut options.cores)?;
+    prepare_requested_helpers(&mut options.helpers)?;
     if !options.install_service {
-        return install_service_cores(&options.cores);
+        return install_requested(&options.cores, &options.helpers);
     }
     let group = resolve_service_group_name()?;
     let debug = options.debug;
@@ -855,7 +956,7 @@ fn main() -> Result<(), Error> {
     }
     shared::repair_active_owner_state()?;
     // Staged where the service is already down, so a core it was running no longer holds its file.
-    install_service_cores(&options.cores)?;
+    install_requested(&options.cores, &options.helpers)?;
     publish_staged_binary(&staged, &target)?;
 
     if openrc {
@@ -941,8 +1042,9 @@ fn main() -> anyhow::Result<()> {
     let mut options = parse_install_arguments(std::env::args_os().skip(1))?;
     let _gate = enter_repair_gate()?;
     prepare_requested_cores(&mut options.cores)?;
+    prepare_requested_helpers(&mut options.helpers)?;
     if !options.install_service {
-        return install_service_cores(&options.cores);
+        return install_requested(&options.cores, &options.helpers);
     }
     if options.debug {
         println!(
@@ -987,6 +1089,7 @@ fn main() -> anyhow::Result<()> {
                     .to_string_lossy()
                     .trim_matches('"')
                     == target.to_string_lossy()
+                && options.helpers.is_empty()
                 && installed_payload_matches(
                     &source,
                     &target,
@@ -1023,7 +1126,7 @@ fn main() -> anyhow::Result<()> {
             // Staged where the service is already down, so a core it was running no longer holds
             // its file open.
             shared::repair_active_owner_state()?;
-            install_service_cores(&options.cores)?;
+            install_requested(&options.cores, &options.helpers)?;
             publish_staged_binary(&staged, &target)?;
             service.change_config(&service_info)?;
             configure_windows_service_recovery(&service)?;
@@ -1036,7 +1139,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     shared::repair_active_owner_state()?;
-    install_service_cores(&options.cores)?;
+    install_requested(&options.cores, &options.helpers)?;
     publish_staged_binary(&staged, &target)?;
     let start_access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START;
     let service = service_manager.create_service(&service_info, start_access)?;
@@ -1388,6 +1491,82 @@ mod core_install_argument_tests {
         assert!(parse_sha256_hex("ab").is_err());
         assert!(parse_sha256_hex(&"zz".repeat(32)).is_err());
         assert!(parse_sha256_hex(&format!("{}g", "ab".repeat(31))).is_err());
+    }
+
+    #[test]
+    fn helper_installation_requires_a_name_and_a_path() {
+        assert!(parse_install_arguments(["--install-helper"].into_iter().map(OsString::from)).is_err());
+        assert!(
+            parse_install_arguments(["--install-helper", "proxybridge"].into_iter().map(OsString::from)).is_err(),
+            "a helper name without a file must be refused"
+        );
+    }
+
+    #[test]
+    fn a_helper_only_install_leaves_the_service_alone() -> anyhow::Result<()> {
+        let options = parse_install_arguments(
+            ["--install-helper", "proxybridge", "/dl/ProxyBridge_CLI.exe"]
+                .into_iter()
+                .map(OsString::from),
+        )?;
+
+        assert!(
+            !options.install_service,
+            "staging a helper must not reinstall the service"
+        );
+        assert!(options.cores.is_empty());
+        assert_eq!(options.helpers.len(), 1);
+        assert_eq!(options.helpers[0].helper, "proxybridge");
+        assert_eq!(options.helpers[0].file_name, OsString::from("ProxyBridge_CLI.exe"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_digest_after_a_helper_attests_that_helper() -> anyhow::Result<()> {
+        let digest = "ab".repeat(32);
+        let options = parse_install_arguments(
+            [
+                "--install-core",
+                "/dl/verge-mihomo",
+                "--install-helper",
+                "proxybridge",
+                "/dl/WinDivert.dll",
+                "--sha256",
+                &digest,
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )?;
+
+        assert_eq!(
+            options.cores[0].sha256, None,
+            "the digest belongs to the helper that follows it, not to an earlier core"
+        );
+        assert_eq!(options.helpers[0].sha256, Some([0xab; 32]));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn helper_files_must_belong_to_an_allowlisted_helper() {
+        let mut unknown = vec![super::HelperInstallRequest {
+            helper: "curl".to_owned(),
+            source: std::path::PathBuf::from("/dl/curl.exe"),
+            file_name: OsString::from("curl.exe"),
+            sha256: Some([0xab; 32]),
+        }];
+        let error = super::prepare_requested_helpers(&mut unknown).expect_err("must refuse an unknown helper");
+        assert!(error.to_string().contains("not allowlisted"), "got {error:#}");
+
+        let mut wrong_file = vec![super::HelperInstallRequest {
+            helper: "proxybridge".to_owned(),
+            source: std::path::PathBuf::from("/dl/evil.exe"),
+            file_name: OsString::from("evil.exe"),
+            sha256: Some([0xab; 32]),
+        }];
+        let error =
+            super::prepare_requested_helpers(&mut wrong_file).expect_err("must refuse a file the helper never loads");
+        assert!(error.to_string().contains("does not ship"), "got {error:#}");
     }
 }
 

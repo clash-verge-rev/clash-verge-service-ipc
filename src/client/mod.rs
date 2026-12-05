@@ -17,8 +17,8 @@ use tokio::{sync::Mutex, task::JoinHandle};
 mod windows_identity;
 
 use crate::{
-    AuthenticatedRequest, AuthenticatedSessionRequest, IPC_AUTH_EXPECT, IPC_PATH, IpcCommand,
-    MIN_REQUIRED_SERVICE_REVISION, MacosProxyConfig, OwnerCredentials, OwnerSessionProof, ProtocolInfo,
+    AuthenticatedRequest, AuthenticatedSessionRequest, HelperStartRequest, HelperStatus, IPC_AUTH_EXPECT, IPC_PATH,
+    IpcCommand, MIN_REQUIRED_SERVICE_REVISION, MacosProxyConfig, OwnerCredentials, OwnerSessionProof, ProtocolInfo,
     ProtocolVersion, ProxyApplyOutcome, RuntimeBundle, RuntimeFileOutcome, RuntimeFileRequest, ServiceStatusSnapshot,
     StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig,
     core::structure::{JsonConvert, Response},
@@ -352,6 +352,60 @@ pub async fn set_system_proxy(
         None,
     )
     .await
+}
+
+/// Requires [`ProtocolInfo::supports_helper_exec`].
+pub async fn start_helper(
+    credentials: &OwnerCredentials,
+    session: &OwnerSessionProof,
+    body: &HelperStartRequest,
+) -> Result<Response<HelperStatus>> {
+    protected_call(
+        Verb::Post,
+        IpcCommand::StartHelper,
+        credentials,
+        Some(session),
+        body.clone(),
+        Some(LIFECYCLE_TIMEOUT),
+    )
+    .await
+}
+
+/// Requires [`ProtocolInfo::supports_helper_exec`].
+pub async fn get_helper_status(
+    credentials: &OwnerCredentials,
+    session: &OwnerSessionProof,
+) -> Result<Response<HelperStatus>> {
+    protected_call(
+        Verb::Get,
+        IpcCommand::HelperStatus,
+        credentials,
+        Some(session),
+        (),
+        None,
+    )
+    .await
+}
+
+/// Requires [`ProtocolInfo::supports_helper_exec`].
+pub async fn stop_helper(credentials: &OwnerCredentials, session: &OwnerSessionProof) -> Result<Response<()>> {
+    protected_call(
+        Verb::Delete,
+        IpcCommand::StopHelper,
+        credentials,
+        Some(session),
+        (),
+        Some(LIFECYCLE_TIMEOUT),
+    )
+    .await
+}
+
+/// Requires [`ProtocolInfo::supports_helper_exec`].
+pub async fn get_helper_logs(
+    credentials: &OwnerCredentials,
+    session: &OwnerSessionProof,
+) -> Result<Response<Vec<String>>> {
+    protected_call(Verb::Get, IpcCommand::HelperLogs, credentials, Some(session), (), None).await
 }
 
 /// Inspects approved cores and global occupancy without exposing another owner's session.

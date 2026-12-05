@@ -6,6 +6,7 @@ use crate::core::desired::{
     persist_owner_core_started, persist_owner_core_stopped, persist_owner_core_stopped_by_key,
     persist_owner_writer_config, persist_start_result,
 };
+use crate::core::helper::{HELPER_MANAGER, helper_logs, stop_helper_if_running};
 use crate::core::logger::{LOG_RING, flush_writer, set_or_update_writer};
 use crate::core::manager::{CORE_IPC_READY_TIMEOUT, CORE_MANAGER, CORE_OUTPUT_DRAIN_TIMEOUT};
 use crate::core::paths::service_paths;
@@ -15,9 +16,9 @@ use crate::core::status::service_status_snapshot;
 use crate::core::structure::{OwnerSessionProof, Response, ServiceLifecycleState};
 use crate::core::validate_proxy_config;
 use crate::{
-    AuthenticatedRequest, AuthenticatedSessionRequest, IpcCommand, MIN_SUPPORTED_CLIENT_REVISION, MacosProxyConfig,
-    OwnerSessionHandle, ProtocolInfo, ProtocolVersion, ProxyApplyOutcome, RuntimeBundle, RuntimeFileRequest,
-    SERVICE_PROTOCOL_HEADER, StartClashRequest, StartClashResult, WriterConfig,
+    AuthenticatedRequest, AuthenticatedSessionRequest, HelperStartRequest, IpcCommand, MIN_SUPPORTED_CLIENT_REVISION,
+    MacosProxyConfig, OwnerSessionHandle, ProtocolInfo, ProtocolVersion, ProxyApplyOutcome, RuntimeBundle,
+    RuntimeFileRequest, SERVICE_PROTOCOL_HEADER, StartClashRequest, StartClashResult, WriterConfig,
 };
 use anyhow::{Context as _, Result as AnyResult, anyhow};
 use http::StatusCode;
@@ -374,6 +375,8 @@ pub async fn stop_ipc_server() -> Result<()> {
 }
 
 async fn complete_ipc_cleanup(core_result: Result<()>) -> Result<()> {
+    // A helper must not outlive the service that supervises it.
+    stop_helper_if_running().await;
     let socket_result = cleanup_ipc_path().await;
     #[cfg(windows)]
     tokio::time::sleep(std::time::Duration::from_millis(70)).await;
@@ -733,6 +736,9 @@ fn create_ipc_router() -> Result<Router> {
                         }
                     };
                 }
+                // Ownership is moving to this request, so the previous owner's helper must go
+                // before its core is replaced.
+                stop_helper_if_running().await;
                 let prepared_runtime = match prepare_runtime(&owner, &start_request.runtime).await {
                     Ok(prepared) => prepared,
                     Err(error) => return service_error(error),
@@ -816,6 +822,9 @@ fn create_ipc_router() -> Result<Router> {
                 if let Err(error) = require_active_session(&owner, &request.session).await {
                     return service_error(error);
                 }
+                // The helper redirects into the core that is about to stop; leaving it running
+                // would keep flows pointed at a closed port.
+                stop_helper_if_running().await;
                 if let Err(error) = clear_proxy_with_direct_compensation().await {
                     return service_error(error);
                 }
@@ -927,6 +936,69 @@ fn create_ipc_router() -> Result<Router> {
                 }
             })
             .await
+        })
+        .post(IpcCommand::StartHelper.as_ref(), |ctx| async move {
+            trace!("Received StartHelper command");
+            let (request, owner) = match authenticate_request::<AuthenticatedSessionRequest<HelperStartRequest>>(&ctx) {
+                ControlFlow::Continue(authenticated) => authenticated,
+                ControlFlow::Break(response) => return response,
+            };
+            // A helper owns privileged process state, so it is created under the lifecycle lock
+            // and only for the session that currently owns the running core.
+            run_owner_mutation(async move {
+                if let Err(error) = require_active_session(&owner, &request.session).await {
+                    return service_error(error);
+                }
+                let mut manager = HELPER_MANAGER.lock().await;
+                match manager.start(&owner.identity, &request.payload).await {
+                    Ok(status) => ok_json(status),
+                    Err(error) => service_error(error),
+                }
+            })
+            .await
+        })
+        .get(IpcCommand::HelperStatus.as_ref(), |ctx| async move {
+            trace!("Received HelperStatus command");
+            let (request, owner) = match authenticate_request::<AuthenticatedSessionRequest<()>>(&ctx) {
+                ControlFlow::Continue(authenticated) => authenticated,
+                ControlFlow::Break(response) => return response,
+            };
+            let _lifecycle_guard = OWNER_LIFECYCLE_LOCK.lock().await;
+            if let Err(error) = require_active_session(&owner, &request.session).await {
+                return service_error(error);
+            }
+            let mut manager = HELPER_MANAGER.lock().await;
+            ok_json(manager.status())
+        })
+        .delete(IpcCommand::StopHelper.as_ref(), |ctx| async move {
+            trace!("Received StopHelper command");
+            let (request, owner) = match authenticate_request::<AuthenticatedSessionRequest<()>>(&ctx) {
+                ControlFlow::Continue(authenticated) => authenticated,
+                ControlFlow::Break(response) => return response,
+            };
+            run_owner_mutation(async move {
+                if let Err(error) = require_active_session(&owner, &request.session).await {
+                    return service_error(error);
+                }
+                let mut manager = HELPER_MANAGER.lock().await;
+                match manager.stop().await {
+                    Ok(()) => ok_empty("Helper stopped successfully"),
+                    Err(error) => service_error(error),
+                }
+            })
+            .await
+        })
+        .get(IpcCommand::HelperLogs.as_ref(), |ctx| async move {
+            trace!("Received HelperLogs command");
+            let (request, owner) = match authenticate_request::<AuthenticatedSessionRequest<()>>(&ctx) {
+                ControlFlow::Continue(authenticated) => authenticated,
+                ControlFlow::Break(response) => return response,
+            };
+            let _lifecycle_guard = OWNER_LIFECYCLE_LOCK.lock().await;
+            if let Err(error) = require_active_session(&owner, &request.session).await {
+                return service_error(error);
+            }
+            ok_json(helper_logs())
         });
     Ok(router)
 }
@@ -1101,6 +1173,49 @@ mod owner_lifecycle_tests {
         let response = tokio::time::timeout(std::time::Duration::from_millis(100), handler(context)).await??;
         let response: super::Response<()> = serde_json::from_slice(&response.body)?;
         assert_eq!(response.code, ServiceErrorCode::ProtocolMismatch as u16);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn helper_routes_are_registered_and_gated_by_the_protocol() -> anyhow::Result<()> {
+        let _guard = super::OWNER_LIFECYCLE_LOCK.lock().await;
+        let router = super::create_ipc_router()?;
+        for (method, path) in [
+            (http::Method::POST, "/helper/start"),
+            (http::Method::GET, "/helper/status"),
+            (http::Method::DELETE, "/helper/stop"),
+            (http::Method::GET, "/helper/logs"),
+        ] {
+            assert!(
+                router.find_handler_and_params(&method, path).is_some(),
+                "{method} {path} must be routed"
+            );
+        }
+
+        let (handler, _) = router
+            .find_handler_and_params(&http::Method::POST, "/helper/start")
+            .unwrap();
+        let context = kode_bridge::RequestContext {
+            method: http::Method::POST,
+            uri: "/helper/start".parse()?,
+            path_params: Default::default(),
+            headers: Default::default(),
+            body: Default::default(),
+            client_info: kode_bridge::ClientInfo {
+                connection_id: 1,
+                connected_at: std::time::Instant::now(),
+                peer_credentials: Default::default(),
+            },
+            timestamp: std::time::Instant::now(),
+        };
+        let response = tokio::time::timeout(std::time::Duration::from_millis(100), handler(context)).await??;
+        let response: super::Response<()> = serde_json::from_slice(&response.body)?;
+        assert_eq!(
+            response.code,
+            ServiceErrorCode::ProtocolMismatch as u16,
+            "a caller without the protocol header must not reach helper execution"
+        );
         Ok(())
     }
 

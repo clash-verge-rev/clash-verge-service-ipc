@@ -65,6 +65,11 @@ impl ServicePaths {
         self.persistent_state_dir.join("cores")
     }
 
+    /// Administrator-approved helper executables, one directory per allowlisted helper.
+    pub fn helper_dir(&self) -> PathBuf {
+        self.persistent_state_dir.join("helpers")
+    }
+
     pub fn active_owner_path(&self) -> PathBuf {
         self.persistent_state_dir.join("active-owner.json")
     }
@@ -104,6 +109,12 @@ impl OwnerPaths {
 
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
+    }
+
+    /// Where the service writes the payload a helper is started with.
+    /// The service owns this path; callers never supply one.
+    pub fn helper_profile_path(&self, helper: &str) -> PathBuf {
+        self.root.join("helpers").join(format!("{helper}.profile"))
     }
 }
 
@@ -168,6 +179,24 @@ pub fn prepare_core_install_directory() -> anyhow::Result<PathBuf> {
     platform_security::ensure_private_installer_directory(root)?;
     platform_security::ensure_private_installer_directory(&cores)?;
     Ok(cores)
+}
+
+/// Prepares the directory the privileged installer stages approved helpers into.
+///
+/// Mirrors [`prepare_core_install_directory`]: the installer owns creation so the service does
+/// not claim the directory back on every start.
+#[cfg(feature = "standalone")]
+pub fn prepare_helper_install_directory(helper: &str) -> anyhow::Result<PathBuf> {
+    let paths = service_paths()?;
+    let root = paths.persistent_state_dir();
+    let helpers = paths.helper_dir();
+    let directory = helpers.join(helper);
+    use crate::core::platform_security;
+
+    platform_security::ensure_private_installer_directory(root)?;
+    platform_security::ensure_private_installer_directory(&helpers)?;
+    platform_security::ensure_private_installer_directory(&directory)?;
+    Ok(directory)
 }
 
 #[cfg(feature = "standalone")]

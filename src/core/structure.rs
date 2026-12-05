@@ -72,6 +72,12 @@ impl ProtocolInfo {
         self.protocol.epoch == ProtocolVersion::current().epoch
             && self.protocol.revision >= crate::MIN_SERVICE_REVISION_FOR_RUNTIME_GEO_READ
     }
+
+    /// Whether this service can run administrator-approved helper processes.
+    pub const fn supports_helper_exec(&self) -> bool {
+        self.protocol.epoch == ProtocolVersion::current().epoch
+            && self.protocol.revision >= crate::MIN_SERVICE_REVISION_FOR_HELPER_EXEC
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +222,35 @@ pub enum RuntimeFileOutcome {
     Absent,
 }
 
+/// A helper the service may execute on behalf of the active owner.
+///
+/// The service owns the executable path and the argument list; a caller chooses only the
+/// allowlisted helper name, the payload the service writes to disk, and a bounded verbosity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperStartRequest {
+    /// Allowlisted helper name, for example `proxybridge`.
+    pub name: String,
+    /// Profile the service writes into the owner's helper directory and passes as a file path.
+    pub payload: String,
+    /// Verbosity level; the allowlist bounds it.
+    pub verbose: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperExit {
+    pub code: Option<i32>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperStatus {
+    pub name: Option<String>,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub started_at: Option<u64>,
+    pub last_exit: Option<HelperExit>,
+}
+
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServiceErrorCode {
@@ -231,6 +266,9 @@ pub enum ServiceErrorCode {
     ProxyClearFailed = 1010,
     ProxyApplyFailed = 1011,
     AppDataRootNotOwned = 1012,
+    HelperUnavailable = 1013,
+    HelperRejected = 1014,
+    HelperFailed = 1015,
 }
 
 pub fn owner_key(identity: &OwnerIdentity) -> String {
@@ -420,6 +458,23 @@ mod tests {
         assert!(
             !newer_epoch.supports_runtime_staging(),
             "a revision number means nothing across an epoch boundary"
+        );
+    }
+
+    #[test]
+    fn helper_execution_has_its_own_capability_gate() {
+        let mut older = ProtocolInfo::current();
+        older.protocol.revision = crate::MIN_SERVICE_REVISION_FOR_HELPER_EXEC - 1;
+
+        assert!(
+            !older.supports_helper_exec(),
+            "a service that predates the helper routes must not be asked to run one"
+        );
+        assert!(ProtocolInfo::current().supports_helper_exec());
+        assert_eq!(
+            crate::PROTOCOL_REVISION,
+            crate::MIN_SERVICE_REVISION_FOR_HELPER_EXEC,
+            "the helper capability ships with the revision that introduced it"
         );
     }
 

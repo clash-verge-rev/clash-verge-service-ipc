@@ -4,11 +4,12 @@ pub use command::IpcCommand;
 pub mod structure;
 pub use structure::{
     AuthenticatedRequest, AuthenticatedSessionRequest, ClashConfig, CoreAvailability, CoreConfig, CoreInspection,
-    CoreRequirement, InstallationStatus, MacosProxyConfig, OWNER_TOKEN_FILE_NAME, OwnerCredentials, OwnerIdentity,
-    OwnerSessionHandle, OwnerSessionProof, ProtocolInfo, ProtocolVersion, ProxyApplyOutcome, RemoteProvider,
-    RuntimeAsset, RuntimeBundle, RuntimeFileOutcome, RuntimeFileRequest, SERVICE_PROTOCOL_HEADER,
-    SESSION_TOKEN_HEX_LEN, ServiceErrorCode, ServiceLifecycleState, ServiceStatusSnapshot, StageRejection,
-    StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig, owner_key,
+    CoreRequirement, HelperExit, HelperStartRequest, HelperStatus, InstallationStatus, MacosProxyConfig,
+    OWNER_TOKEN_FILE_NAME, OwnerCredentials, OwnerIdentity, OwnerSessionHandle, OwnerSessionProof, ProtocolInfo,
+    ProtocolVersion, ProxyApplyOutcome, RemoteProvider, RuntimeAsset, RuntimeBundle, RuntimeFileOutcome,
+    RuntimeFileRequest, SERVICE_PROTOCOL_HEADER, SESSION_TOKEN_HEX_LEN, ServiceErrorCode, ServiceLifecycleState,
+    ServiceStatusSnapshot, StageRejection, StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig,
+    owner_key,
 };
 
 pub mod paths;
@@ -16,7 +17,7 @@ pub use paths::{
     CORE_DISPLACED_EXTENSION, CORE_STAGING_EXTENSION, OwnerPaths, ServicePaths, mihomo_ipc_path, service_paths,
 };
 #[cfg(feature = "standalone")]
-pub use paths::{prepare_core_install_directory, prepare_service_install_directory};
+pub use paths::{prepare_core_install_directory, prepare_helper_install_directory, prepare_service_install_directory};
 
 #[cfg(feature = "standalone")]
 mod atomic_file;
@@ -24,6 +25,8 @@ mod atomic_file;
 mod auth;
 #[cfg(feature = "standalone")]
 mod desired;
+#[cfg(feature = "standalone")]
+mod helper;
 #[cfg(feature = "standalone")]
 mod installation;
 #[cfg(feature = "standalone")]
@@ -69,6 +72,8 @@ pub(in crate::core) use windows_security as platform_security;
 
 #[cfg(feature = "standalone")]
 pub use desired::{ActiveOwnerState, DesiredState, load_active_owner, load_owner_desired_state, restore_desired_state};
+#[cfg(feature = "standalone")]
+pub use helper::{HELPER_ALLOWLIST, HelperAllowlist, helper_allowlist_entry};
 #[cfg(feature = "standalone")]
 pub use logger::{flush_service_log, init_service_logging};
 #[cfg(feature = "standalone")]
