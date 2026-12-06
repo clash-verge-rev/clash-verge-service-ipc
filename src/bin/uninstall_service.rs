@@ -3,6 +3,9 @@ fn main() {
     panic!("This program is not intended to run on this platform.");
 }
 
+#[cfg(target_os = "macos")]
+#[path = "shared/launchd.rs"]
+mod launchd;
 mod shared;
 
 use anyhow::Error;
@@ -127,7 +130,7 @@ fn main() -> Result<(), Error> {
     );
     let service_id = clash_verge_service_ipc::MACOS_SERVICE_ID;
 
-    let stopped = clash_verge_service_ipc::stop_for_maintenance(|| shared::bootout_launchd_service(debug))?;
+    let stopped = clash_verge_service_ipc::stop_for_maintenance(|| launchd::bootout(debug))?;
     stopped.retire_uninstalled_session()?;
     let _ = run_command("launchctl", &["disable", &format!("system/{}", service_id)], debug);
     if Path::new(&plist_file).exists() {

@@ -3,6 +3,9 @@ fn main() {
     panic!("This program is not intended to run on this platform.");
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[path = "shared/launchd.rs"]
+mod launchd;
 #[cfg(all(target_os = "linux", not(test)))]
 #[path = "installer/selinux.rs"]
 mod selinux;
@@ -745,7 +748,7 @@ fn main() -> Result<(), Error> {
     );
     let plist_path = plist_file.to_string_lossy().into_owned();
 
-    let stopped = clash_verge_service_ipc::stop_for_maintenance(|| shared::bootout_launchd_service(debug))?;
+    let stopped = clash_verge_service_ipc::stop_for_maintenance(|| launchd::bootout(debug))?;
     // Staged where the service is already down, so a core it was running no longer holds its file.
     install_service_cores(&options.cores)?;
     publish_staged_binary(&staged, &target_binary_path)?;
@@ -762,7 +765,7 @@ fn main() -> Result<(), Error> {
     set_macos_permissions(&bundle_path, 0o755)?;
     set_macos_owner_recursive(&bundle_path)?;
 
-    let launchd_target = shared::launchd_service_target();
+    let launchd_target = launchd::service_target();
     drop(stopped);
     run_command("launchctl", &["enable", &launchd_target], debug)?;
     run_command("launchctl", &["bootstrap", "system", &plist_path], debug)?;
@@ -1359,5 +1362,40 @@ mod tests {
         };
 
         assert_eq!(lookup_group_name(gid, 8).unwrap().as_deref(), Some(name));
+    }
+}
+
+#[cfg(test)]
+mod launchd_tests {
+    #[test]
+    fn missing_launchd_service_skips_bootout() {
+        let loaded = super::launchd::service_loaded(
+            Some(113),
+            "Could not find service \"io.github.clash-verge-rev.clash-verge-rev.service\" in domain for system",
+        )
+        .unwrap();
+
+        assert!(!loaded);
+    }
+
+    #[test]
+    fn loaded_launchd_service_runs_bootout() {
+        let loaded = super::launchd::service_loaded(Some(0), "").unwrap();
+
+        assert!(loaded);
+    }
+
+    #[test]
+    fn unexpected_launchd_exit_is_an_error() {
+        let result = super::launchd::service_loaded(Some(5), "Could not find service");
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn unexpected_launchd_diagnostic_is_an_error() {
+        let result = super::launchd::service_loaded(Some(113), "Operation not permitted");
+
+        assert!(result.is_err());
     }
 }
