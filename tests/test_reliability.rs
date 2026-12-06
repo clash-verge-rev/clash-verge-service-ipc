@@ -384,3 +384,55 @@ async fn cancelled_start_is_owned_until_shutdown_finishes_and_reaps_the_core() -
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn unready_core_is_recorded_until_its_exit_is_confirmed() -> Result<()> {
+    let server = start_server().await?;
+    let credentials = common::owner_credentials();
+    let root = std::env::temp_dir().join(format!("service-unready-core-{}", std::process::id()));
+    std::fs::create_dir_all(&root)?;
+    let gate = root.join("core.gate");
+    let request = StartClashRequest {
+        runtime: RuntimeBundle {
+            yaml: format!(
+                "mode: direct\nfixture-ready-gate: {}\nfixture-exit-before-ready: true\n",
+                gate.display()
+            ),
+            assets: Vec::new(),
+            remote_providers: Vec::new(),
+            core_path: common::test_bin_path("mock_binary").to_string_lossy().into_owned(),
+        },
+        proposed_session_token: "97".repeat(32),
+    };
+    let caller_credentials = credentials.clone();
+    let caller = tokio::spawn(async move { start_clash(&caller_credentials, &request).await });
+    wait_until("admitted core startup", async || {
+        gate.with_extension("waiting").exists()
+    })
+    .await?;
+    let waiting_pid: u64 = std::fs::read_to_string(gate.with_extension("waiting"))?.parse()?;
+    let record_path = clash_verge_service_ipc::service_paths()?
+        .core_runtime_path()
+        .to_path_buf();
+    let recorded = wait_until("the runtime record of the unready core", async || {
+        std::fs::read(&record_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|record| record["pid"].as_u64() == Some(waiting_pid))
+    })
+    .await;
+    std::fs::write(&gate, b"exit")?;
+    let started = caller.await??;
+    stop_server(server).await?;
+    std::fs::remove_dir_all(root)?;
+    recorded?;
+    anyhow::ensure!(
+        started.code != 0,
+        "a core that exited before becoming ready was started: {}",
+        started.message
+    );
+    anyhow::ensure!(!record_path.exists(), "the terminated unready core stayed recorded");
+    Ok(())
+}

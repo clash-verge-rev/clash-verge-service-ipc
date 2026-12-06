@@ -1,5 +1,7 @@
 use crate::core::desired::ActiveOwnerState;
+use crate::core::manager::CORE_TERM_GRACE;
 use crate::core::paths::service_paths;
+use crate::core::process::terminate_process_if_identity;
 use crate::{OwnerIdentity, owner_key};
 use anyhow::{Context as _, Result};
 use std::fs::{File, OpenOptions};
@@ -76,6 +78,13 @@ pub fn stop_for_maintenance(stop: impl FnOnce() -> Result<()>) -> Result<Stopped
         let current = read_core_record_at(paths.core_runtime_path()).await?;
         let old = read_core_record_at(&legacy).await?;
         for record in previous.iter().chain(&current).chain(&old) {
+            if record.is_running()? {
+                // The daemon that supervised this core is gone; maintenance is the last caller able to stop it.
+                eprintln!("Stopping the previous Service core (PID {})", record.pid);
+                terminate_process_if_identity(record.pid, &record.identity, CORE_TERM_GRACE)
+                    .await
+                    .with_context(|| format!("failed to stop the previous Service core {}", record.pid))?;
+            }
             anyhow::ensure!(
                 !record.is_running()?,
                 "the previous Service core (PID {}) is still running; maintenance is incomplete",
@@ -328,5 +337,70 @@ fn lock_stopped_service(file: &File, timeout: std::time::Duration) -> Result<()>
             });
         }
         std::thread::sleep(Duration::from_millis(100).min(remaining));
+    }
+}
+
+#[cfg(all(test, unix, feature = "test"))]
+mod tests {
+    use super::*;
+    use crate::core::process::{ProcessIdentity, process_identity};
+    use crate::core::runtime::{CoreRuntimeRecord, write_core_runtime_record};
+    use serial_test::serial;
+
+    fn recorded_stand_in(identity: impl FnOnce(u32) -> Result<ProcessIdentity>) -> Result<std::process::Child> {
+        let core = std::process::Command::new("sleep").args(["30"]).spawn()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(write_core_runtime_record(&CoreRuntimeRecord {
+            pid: core.id(),
+            ipc_path: String::new(),
+            identity: identity(core.id())?,
+        }))?;
+        Ok(core)
+    }
+
+    /// The kernel can report a just-killed process as gone before its exit is collectable.
+    fn exited_within(core: &mut std::process::Child) -> Result<bool> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while core.try_wait()?.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(core.try_wait()?.is_some())
+    }
+
+    #[test]
+    #[serial]
+    fn stop_for_maintenance_terminates_a_verified_surviving_core() -> Result<()> {
+        let mut core =
+            recorded_stand_in(|pid| process_identity(pid)?.context("surviving core exited before maintenance"))?;
+
+        let stopped = stop_for_maintenance(|| Ok(()));
+
+        let exited = exited_within(&mut core)?;
+        let _stopped = stopped?;
+        anyhow::ensure!(exited, "maintenance left the surviving core running");
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn stop_for_maintenance_spares_a_process_reusing_a_dead_core_pid() -> Result<()> {
+        let mut stand_in = recorded_stand_in(|_| {
+            Ok(ProcessIdentity {
+                executable: "/retired/core".into(),
+                started_at: 0,
+            })
+        })?;
+
+        let stopped = stop_for_maintenance(|| Ok(()));
+        let exited = exited_within(&mut stand_in)?;
+        stand_in.kill()?;
+        stand_in.wait()?;
+
+        let _stopped = stopped?;
+        anyhow::ensure!(
+            !exited,
+            "maintenance killed a process that only reuses the recorded PID"
+        );
+        Ok(())
     }
 }

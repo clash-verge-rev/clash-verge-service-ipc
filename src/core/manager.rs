@@ -286,17 +286,22 @@ fn unix_timestamp_secs() -> u64 {
         .unwrap_or_default()
 }
 
-async fn write_runtime_record_for_config(pid: Option<u32>, config: &ClashConfig, context: &'static str) -> Result<()> {
+/// Callers record a spawned core before waiting for its IPC endpoint: a daemon that dies while
+/// waiting must leave the core findable. A core that already exited leaves nothing to record, and
+/// on Unix the directory fsync follows the rename, so `Err` may still have replaced the record;
+/// callers discard it once the core is terminated.
+async fn write_runtime_record_for_config(pid: Option<u32>, config: &ClashConfig) -> Result<()> {
     let pid = pid.context("spawned core did not expose a process ID")?;
-    let identity =
-        process_identity(pid)?.with_context(|| format!("core process {pid} exited before runtime record {context}"))?;
-    write_core_runtime_record(&CoreRuntimeRecord {
-        pid,
-        ipc_path: config.core_config.core_ipc_path.clone(),
-        identity,
-    })
-    .await
-    .with_context(|| format!("failed to write core runtime record {context}"))
+    if let Some(identity) = process_identity(pid).with_context(|| format!("failed to identify spawned core {pid}"))? {
+        write_core_runtime_record(&CoreRuntimeRecord {
+            pid,
+            ipc_path: config.core_config.core_ipc_path.clone(),
+            identity,
+        })
+        .await
+        .context("failed to write core runtime record")?;
+    }
+    Ok(())
 }
 
 pub struct CoreManager {
@@ -382,39 +387,25 @@ impl CoreManager {
         let mut child_guard = run_with_logging(&config.core_config.core_path, &args, &owner).await?;
         let child_pid = child_guard.id();
 
-        if let Err(error) = child_guard
-            .await_ipc(config.core_config.core_ipc_path.clone(), owner.clone())
-            .await
-        {
-            // Never became ready: kill at once.
-            if let Err(kill_error) = child_guard.terminate(Duration::ZERO).await {
-                self.status.write().started(child_pid);
-                self.running_config = Some(config.clone());
-                if let Err(record_error) =
-                    write_runtime_record_for_config(child_pid, &config, "after failed initial cleanup").await
-                {
-                    warn!("Failed to record unconfirmed core cleanup: {record_error:#}");
-                }
-                *self.failed_child.lock().await = Some(child_guard);
-                set_core_lifecycle_state(ServiceLifecycleState::Fatal);
-                return Err(anyhow!(
-                    "failed to secure core IPC: {error:#}; failed to terminate spawned core: {kill_error:#}"
-                ));
-            }
-            return Err(error);
+        let secured = async {
+            write_runtime_record_for_config(child_pid, &config).await?;
+            child_guard
+                .await_ipc(config.core_config.core_ipc_path.clone(), owner.clone())
+                .await
+                .context("failed to secure core IPC")
         }
-
-        if let Err(record_error) = write_runtime_record_for_config(child_pid, &config, "after start").await {
+        .await;
+        if let Err(error) = secured {
+            // Not ready or not recorded: kill at once.
             if let Err(kill_error) = child_guard.terminate(Duration::ZERO).await {
                 self.status.write().started(child_pid);
                 self.running_config = Some(config.clone());
                 *self.failed_child.lock().await = Some(child_guard);
                 set_core_lifecycle_state(ServiceLifecycleState::Fatal);
-                return Err(anyhow!(
-                    "{record_error:#}; failed to terminate unrecorded core: {kill_error:#}"
-                ));
+                return Err(anyhow!("{error:#}; failed to terminate spawned core: {kill_error:#}"));
             }
-            return Err(record_error);
+            remove_core_runtime_record().await;
+            return Err(error);
         }
 
         {
@@ -593,6 +584,19 @@ impl CoreManager {
                     match run_with_logging(&config.core_config.core_path, &args, &owner).await {
                         Ok(mut new_guard) => {
                             let new_pid = new_guard.id();
+                            if let Err(record_error) = write_runtime_record_for_config(new_pid, &config).await {
+                                error!("Failed to record restarted core: {record_error:#}");
+                                if let Err(kill_error) = new_guard.terminate(Duration::ZERO).await {
+                                    error!("Failed to terminate unrecorded restarted core: {kill_error:#}");
+                                    shared_status.write().started(new_pid);
+                                    *failed_child_arc.lock().await = Some(new_guard);
+                                    set_core_lifecycle_state(ServiceLifecycleState::Fatal);
+                                    return Err(kill_error.context("failed to terminate unrecorded restarted core"));
+                                }
+                                remove_core_runtime_record().await;
+                                recovery_exhausted = true;
+                                break 'watchdog;
+                            }
                             if let Err(error) = new_guard
                                 .await_ipc(config.core_config.core_ipc_path.clone(), owner.clone())
                                 .await
@@ -601,20 +605,12 @@ impl CoreManager {
                                 if let Err(kill_error) = new_guard.terminate(Duration::ZERO).await {
                                     error!("Failed to terminate core after IPC hardening failure: {kill_error:#}");
                                     shared_status.write().started(new_pid);
-                                    if let Err(record_error) = write_runtime_record_for_config(
-                                        new_pid,
-                                        &config,
-                                        "after failed restart cleanup",
-                                    )
-                                    .await
-                                    {
-                                        warn!("Failed to record unconfirmed restarted core cleanup: {record_error:#}");
-                                    }
                                     *failed_child_arc.lock().await = Some(new_guard);
                                     set_core_lifecycle_state(ServiceLifecycleState::Fatal);
                                     return Err(kill_error
                                         .context("failed to terminate restarted core after IPC hardening failure"));
                                 }
+                                remove_core_runtime_record().await;
                                 consecutive_attempt += 1;
                                 let now = Instant::now();
                                 restart_timestamps.retain(|timestamp| {
@@ -622,21 +618,6 @@ impl CoreManager {
                                 });
                                 restart_timestamps.push(now);
                                 continue;
-                            }
-                            if let Err(record_error) =
-                                write_runtime_record_for_config(new_pid, &config, "after restart").await
-                            {
-                                error!("Failed to commit restarted core runtime: {record_error:#}");
-                                if let Err(kill_error) = new_guard.terminate(Duration::ZERO).await {
-                                    shared_status.write().started(new_pid);
-                                    *failed_child_arc.lock().await = Some(new_guard);
-                                    set_core_lifecycle_state(ServiceLifecycleState::Fatal);
-                                    return Err(anyhow!(
-                                        "{record_error:#}; failed to terminate unrecorded restarted core: {kill_error:#}"
-                                    ));
-                                }
-                                recovery_exhausted = true;
-                                break 'watchdog;
                             }
                             core_started = Instant::now();
                             {
