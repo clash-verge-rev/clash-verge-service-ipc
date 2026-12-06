@@ -11,6 +11,12 @@ pub(super) struct CoreRuntimeRecord {
     pub(super) identity: ProcessIdentity,
 }
 
+impl CoreRuntimeRecord {
+    pub(super) fn is_running(&self) -> Result<bool> {
+        Ok(crate::core::process::process_identity(self.pid)?.as_ref() == Some(&self.identity))
+    }
+}
+
 pub(super) async fn write_core_runtime_record(record: &CoreRuntimeRecord) -> Result<()> {
     let paths = service_paths()?;
     if let Some(parent) = paths.core_runtime_path().parent() {
@@ -19,10 +25,7 @@ pub(super) async fn write_core_runtime_record(record: &CoreRuntimeRecord) -> Res
             .with_context(|| format!("failed to create core runtime directory {:?}", parent))?;
     }
 
-    write_runtime_json(paths.core_runtime_path(), record).await
-}
-
-pub(super) async fn write_runtime_json(destination: &std::path::Path, record: &impl Serialize) -> Result<()> {
+    let destination = paths.core_runtime_path();
     let temporary = destination.with_extension("json.tmp");
     let json = serde_json::to_vec_pretty(record)?;
     let mut file = tokio::fs::File::create(&temporary)
@@ -44,19 +47,21 @@ pub(super) async fn write_runtime_json(destination: &std::path::Path, record: &i
 }
 
 pub(super) async fn read_core_runtime_record() -> Result<Option<CoreRuntimeRecord>> {
-    let paths = service_paths()?;
-    let content = match tokio::fs::read(paths.core_runtime_path()).await {
+    read_core_record_at(service_paths()?.core_runtime_path()).await
+}
+
+pub(super) async fn read_core_record_at(path: &std::path::Path) -> Result<Option<CoreRuntimeRecord>> {
+    let content = match tokio::fs::read(path).await {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read core runtime record {:?}", paths.core_runtime_path()));
+            return Err(error).with_context(|| format!("failed to read core runtime record {path:?}"));
         }
     };
 
     serde_json::from_slice(&content)
         .map(Some)
-        .with_context(|| format!("invalid core runtime record {:?}", paths.core_runtime_path()))
+        .with_context(|| format!("invalid core runtime record {path:?}"))
 }
 
 pub(super) async fn remove_core_runtime_record() {

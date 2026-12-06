@@ -51,22 +51,33 @@ fn quarantine_invalid_active_owner(preserve_proxy_receipt: bool) -> Result<Optio
 
 /// Keeps the daemon stopped while privileged maintenance replaces or removes its files.
 pub fn stop_for_maintenance(stop: impl FnOnce() -> Result<()>) -> Result<StoppedServiceGuard> {
-    let pending = crate::prepare_service_install_directory()?.join("maintenance-cores.json");
+    use crate::core::runtime::read_core_record_at;
+
+    crate::prepare_service_install_directory()?;
+    let paths = service_paths()?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let mut records: Vec<crate::core::runtime::CoreRuntimeRecord> = match std::fs::read(&pending) {
-        Ok(bytes) => serde_json::from_slice(&bytes).context("invalid pending Service core identities")?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error).context("cannot read pending Service core identities"),
-    };
-    // systemd can remove RuntimeDirectory during stop. Keep the identity even if maintenance is interrupted.
-    runtime.block_on(remember_maintenance_core(&pending, &mut records))?;
+    let previous = runtime.block_on(read_core_record_at(paths.core_runtime_path()))?;
+    let legacy = paths.runtime_dir().join(format!("{}.core.json", crate::SERVICE_SLUG));
+    if let Some(old) = runtime.block_on(read_core_record_at(&legacy))?
+        && old.is_running()?
+        && previous.as_ref() != Some(&old)
+    {
+        if let Some(previous) = &previous {
+            anyhow::ensure!(
+                !previous.is_running()?,
+                "another recorded Service core is still running"
+            );
+        }
+        runtime.block_on(crate::core::runtime::write_core_runtime_record(&old))?;
+    }
     stop()?;
     let guard = acquire_stopped_service_guard()?;
     runtime.block_on(async {
-        remember_maintenance_core(&pending, &mut records).await?;
-        for record in &records {
+        let current = read_core_record_at(paths.core_runtime_path()).await?;
+        let old = read_core_record_at(&legacy).await?;
+        for record in previous.iter().chain(&current).chain(&old) {
             anyhow::ensure!(
-                crate::core::process::process_identity(record.pid)?.as_ref() != Some(&record.identity),
+                !record.is_running()?,
                 "the previous Service core (PID {}) is still running; maintenance is incomplete",
                 record.pid
             );
@@ -78,25 +89,15 @@ pub fn stop_for_maintenance(stop: impl FnOnce() -> Result<()>) -> Result<Stopped
         if let Some(active) = crate::core::desired::load_active_owner().await? {
             crate::core::proxy::ProxyScope::restored(active).finish().await?;
         }
-        if !records.is_empty() {
-            std::fs::remove_file(&pending).context("failed to retire confirmed Service core identities")?;
+        if current.is_some() {
+            std::fs::remove_file(paths.core_runtime_path()).context("failed to retire Service core identity")?;
+        }
+        if old.is_some() {
+            std::fs::remove_file(&legacy).context("failed to retire legacy Service core identity")?;
         }
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(guard)
-}
-
-async fn remember_maintenance_core(
-    path: &std::path::Path,
-    records: &mut Vec<crate::core::runtime::CoreRuntimeRecord>,
-) -> Result<()> {
-    if let Some(record) = crate::core::runtime::read_core_runtime_record().await?
-        && !records.contains(&record)
-    {
-        records.push(record);
-        crate::core::runtime::write_runtime_json(path, records).await?;
-    }
-    Ok(())
 }
 
 pub fn cleanup_stale_owner_state() -> Result<Vec<String>> {

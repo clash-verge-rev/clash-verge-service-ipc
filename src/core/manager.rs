@@ -453,6 +453,7 @@ impl CoreManager {
                 *self.failed_child.lock().await = Some(child_guard);
                 return Err(error.context("failed to retry termination of tracked core"));
             }
+            remove_core_runtime_record().await;
             recovered_failed_child = true;
         }
         if !recovered_failed_child {
@@ -470,7 +471,6 @@ impl CoreManager {
             info!("No running config to clear");
         }
 
-        remove_core_runtime_record().await;
         self.after_stop(core_ipc_path).await;
         set_core_lifecycle_state(ServiceLifecycleState::Running);
 
@@ -513,6 +513,7 @@ impl CoreManager {
                                     "failed to terminate core during watchdog shutdown",
                                 ));
                             }
+                            remove_core_runtime_record().await;
                             break 'watchdog;
                         }
                         wait_result = child.wait() => wait_result,
@@ -522,7 +523,13 @@ impl CoreManager {
                 let status = match wait_result {
                     Ok(status) => status,
                     Err(error) => {
-                        warn!("Failed to wait for core process: {}", error);
+                        warn!("Failed to wait for core process: {error}");
+                        if let Err(error) = current_guard.terminate(Duration::ZERO).await {
+                            error!("Failed to terminate core after wait error: {error:#}");
+                            *failed_child_arc.lock().await = Some(current_guard);
+                        } else {
+                            remove_core_runtime_record().await;
+                        }
                         recovery_exhausted = true;
                         break;
                     }
@@ -655,8 +662,9 @@ impl CoreManager {
                 }
             }
 
-            shared_status.write().stopped();
-            remove_core_runtime_record().await;
+            if failed_child_arc.lock().await.is_none() {
+                shared_status.write().stopped();
+            }
             if recovery_exhausted {
                 set_core_lifecycle_state(ServiceLifecycleState::Fatal);
                 if let Err(error) = proxy.finish().await {

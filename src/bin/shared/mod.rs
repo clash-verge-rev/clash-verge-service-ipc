@@ -74,18 +74,22 @@ pub(crate) fn stop_linux_service(openrc: bool, debug: bool) -> Result<(), Error>
             run_command("rc-service", &[clash_verge_service_ipc::SERVICE_SLUG, "stop"], debug)?;
         }
     } else {
-        if let Err(stop) = run_command("systemctl", &["stop", &unit], debug) {
-            let status = std::process::Command::new("systemctl")
-                .args(["show", "--property=LoadState,ActiveState", &unit])
-                .output()?;
-            let properties = String::from_utf8_lossy(&status.stdout);
-            if !(status.status.success() || status.status.code() == Some(4))
-                || !properties.lines().any(|line| line == "LoadState=not-found")
-                || !properties.lines().any(|line| line == "ActiveState=inactive")
-            {
-                return Err(stop);
-            }
+        let stop = run_command("systemctl", &["stop", &unit], debug);
+        // An old daemon may have restarted the core between the identity snapshot and stop.
+        let status = std::process::Command::new("systemctl")
+            .args(["show", "--all", "--property=LoadState,ActiveState,ControlGroup", &unit])
+            .output()?;
+        let properties = String::from_utf8_lossy(&status.stdout);
+        let missing = properties.lines().any(|line| line == "LoadState=not-found")
+            && properties.lines().any(|line| line == "ActiveState=inactive");
+        if missing && (status.status.success() || status.status.code() == Some(4)) {
+            return Ok(());
         }
+        stop?;
+        anyhow::ensure!(
+            status.status.success() && properties.lines().any(|line| line == "ControlGroup="),
+            "could not confirm that the Service control group was released after stop: {properties}"
+        );
     }
     Ok(())
 }

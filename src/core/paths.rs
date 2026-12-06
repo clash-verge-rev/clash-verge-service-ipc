@@ -113,13 +113,18 @@ pub fn service_paths() -> std::io::Result<ServicePaths> {
     let runtime_dir = runtime_dir();
     #[cfg(windows)]
     let runtime_dir = persistent_state_dir.join("runtime");
+    #[cfg(all(target_os = "linux", not(feature = "test")))]
+    // systemd removes the service RuntimeDirectory on stop, even if a core survives.
+    let core_runtime_path = Path::new("/run").join(format!("{}.core.json", crate::SERVICE_SLUG));
+    #[cfg(not(all(target_os = "linux", not(feature = "test"))))]
+    let core_runtime_path = runtime_dir.join("core.json");
     Ok(ServicePaths {
         desired_state_path: persistent_state_dir.join("desired-state.json"),
         persistent_state_dir,
         ipc_path: PathBuf::from(crate::IPC_PATH),
         owner_lock_path: runtime_dir.join(format!("{}.owner.lock", crate::SERVICE_SLUG)),
         pid_file_path: runtime_dir.join(format!("{}.pid", crate::SERVICE_SLUG)),
-        core_runtime_path: runtime_dir.join(format!("{}.core.json", crate::SERVICE_SLUG)),
+        core_runtime_path,
         runtime_dir,
     })
 }
