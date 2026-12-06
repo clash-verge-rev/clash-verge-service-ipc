@@ -607,50 +607,6 @@ fn wait_for_service_ready() -> Result<(), Error> {
     })
 }
 
-#[cfg(target_os = "macos")]
-fn launchd_service_target() -> String {
-    format!("system/{}", clash_verge_service_ipc::MACOS_SERVICE_ID)
-}
-
-#[cfg(any(target_os = "macos", test))]
-#[derive(Debug, PartialEq, Eq)]
-enum LaunchdInstallPlan {
-    SkipBootout,
-    Bootout,
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn classify_launchd_service_probe(exit_code: Option<i32>, diagnostic: &str) -> Result<LaunchdInstallPlan, Error> {
-    match exit_code {
-        Some(0) => Ok(LaunchdInstallPlan::Bootout),
-        Some(113) if diagnostic.contains("Could not find service") => Ok(LaunchdInstallPlan::SkipBootout),
-        _ => Err(anyhow::anyhow!(
-            "Unexpected launchctl service probe result (exit code: {:?}): {}",
-            exit_code,
-            diagnostic
-        )),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn probe_launchd_service(debug: bool) -> Result<LaunchdInstallPlan, Error> {
-    if debug {
-        println!("Executing: launchctl print {}", launchd_service_target());
-    }
-
-    let output = std::process::Command::new("launchctl")
-        .args(["print", &launchd_service_target()])
-        .output()
-        .map_err(|e| anyhow::anyhow!("Failed to probe launchd service: {}", e))?;
-    let diagnostic = format!(
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    classify_launchd_service_probe(output.status.code(), &diagnostic)
-}
-
 #[cfg(unix)]
 fn env_u32(key: &str) -> Option<u32> {
     std::env::var(key).ok()?.parse().ok()
@@ -754,7 +710,6 @@ fn main() -> Result<(), Error> {
     let _cleanup = shared::LegacyExecutionLockCleanup;
     let group_name = resolve_service_group_name()?;
     let debug = options.debug;
-    let launchd_install_plan = probe_launchd_service(debug)?;
     let service_binary_path = bundled_service_binary()?;
 
     let bundle_path = PathBuf::from("/Library/PrivilegedHelperTools")
@@ -790,11 +745,7 @@ fn main() -> Result<(), Error> {
     );
     let plist_path = plist_file.to_string_lossy().into_owned();
 
-    if launchd_install_plan == LaunchdInstallPlan::Bootout {
-        // A loaded job may have lost its plist; only the label still reaches it.
-        run_command("launchctl", &["bootout", &launchd_service_target()], debug)?;
-    }
-    shared::repair_active_owner_state()?;
+    let stopped = clash_verge_service_ipc::stop_for_maintenance(|| shared::bootout_launchd_service(debug))?;
     // Staged where the service is already down, so a core it was running no longer holds its file.
     install_service_cores(&options.cores)?;
     publish_staged_binary(&staged, &target_binary_path)?;
@@ -811,7 +762,8 @@ fn main() -> Result<(), Error> {
     set_macos_permissions(&bundle_path, 0o755)?;
     set_macos_owner_recursive(&bundle_path)?;
 
-    let launchd_target = launchd_service_target();
+    let launchd_target = shared::launchd_service_target();
+    drop(stopped);
     run_command("launchctl", &["enable", &launchd_target], debug)?;
     run_command("launchctl", &["bootstrap", "system", &plist_path], debug)?;
     run_command(
@@ -850,16 +802,12 @@ fn main() -> Result<(), Error> {
     let unit_path = PathBuf::from("/etc/systemd/system").join(&unit_name);
     let openrc = shared::openrc_booted();
 
-    if openrc {
-        let _ = run_command("rc-service", &[clash_verge_service_ipc::SERVICE_SLUG, "stop"], debug);
-    } else {
-        let _ = run_command("systemctl", &["stop", &unit_name], debug);
-    }
-    shared::repair_active_owner_state()?;
+    let stopped = clash_verge_service_ipc::stop_for_maintenance(|| shared::stop_linux_service(openrc, debug))?;
     // Staged where the service is already down, so a core it was running no longer holds its file.
     install_service_cores(&options.cores)?;
     publish_staged_binary(&staged, &target)?;
 
+    drop(stopped);
     if openrc {
         install_openrc_service(&target, &group, debug)?;
         wait_for_service_ready()?;
@@ -1002,34 +950,37 @@ fn main() -> anyhow::Result<()> {
                 remove_ordinary_file_if_exists(&staged)?;
                 return Ok(());
             }
-            if status.current_state != ServiceState::Stopped {
-                if let Err(error) = service.stop()
-                    && !matches!(
-                        &error,
-                        WindowsServiceError::Winapi(error)
-                            if error.raw_os_error() == Some(ERROR_SERVICE_NOT_ACTIVE)
-                    )
-                {
-                    return Err(error.into());
-                }
-                for _ in 0..200 {
-                    if service.query_status()?.current_state == ServiceState::Stopped {
-                        break;
+            let stopped = clash_verge_service_ipc::stop_for_maintenance(|| {
+                if status.current_state != ServiceState::Stopped {
+                    if let Err(error) = service.stop()
+                        && !matches!(
+                            &error,
+                            WindowsServiceError::Winapi(error)
+                                if error.raw_os_error() == Some(ERROR_SERVICE_NOT_ACTIVE)
+                        )
+                    {
+                        return Err(error.into());
                     }
-                    thread::sleep(Duration::from_millis(100));
+                    for _ in 0..200 {
+                        if service.query_status()?.current_state == ServiceState::Stopped {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    if service.query_status()?.current_state != ServiceState::Stopped {
+                        bail!("timed out waiting for service to stop before replacement");
+                    }
                 }
-                if service.query_status()?.current_state != ServiceState::Stopped {
-                    bail!("timed out waiting for service to stop before replacement");
-                }
-            }
 
+                Ok(())
+            })?;
             // Staged where the service is already down, so a core it was running no longer holds
             // its file open.
-            shared::repair_active_owner_state()?;
             install_service_cores(&options.cores)?;
             publish_staged_binary(&staged, &target)?;
             service.change_config(&service_info)?;
             configure_windows_service_recovery(&service)?;
+            drop(stopped);
             service.start(&Vec::<&OsStr>::new())?;
             wait_for_service_ready()?;
             return Ok(());
@@ -1038,7 +989,7 @@ fn main() -> anyhow::Result<()> {
         Err(error) => return Err(error.into()),
     }
 
-    shared::repair_active_owner_state()?;
+    let stopped = clash_verge_service_ipc::stop_for_maintenance(|| Ok(()))?;
     install_service_cores(&options.cores)?;
     publish_staged_binary(&staged, &target)?;
     let start_access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START;
@@ -1046,6 +997,7 @@ fn main() -> anyhow::Result<()> {
 
     service.set_description("Clash Verge Service helps to launch Clash Core")?;
     configure_windows_service_recovery(&service)?;
+    drop(stopped);
     service.start(&Vec::<&OsStr>::new())?;
     wait_for_service_ready()?;
 
@@ -1394,43 +1346,10 @@ mod core_install_argument_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use super::*;
+    use super::lookup_group_name;
 
-    #[test]
-    fn missing_launchd_service_skips_bootout() {
-        let plan = classify_launchd_service_probe(
-            Some(113),
-            "Could not find service \"io.github.clash-verge-rev.clash-verge-rev.service\" in domain for system",
-        )
-        .unwrap();
-
-        assert_eq!(plan, LaunchdInstallPlan::SkipBootout);
-    }
-
-    #[test]
-    fn loaded_launchd_service_runs_bootout() {
-        let plan = classify_launchd_service_probe(Some(0), "").unwrap();
-
-        assert_eq!(plan, LaunchdInstallPlan::Bootout);
-    }
-
-    #[test]
-    fn unexpected_launchd_exit_is_an_error() {
-        let result = classify_launchd_service_probe(Some(5), "Could not find service");
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn unexpected_launchd_diagnostic_is_an_error() {
-        let result = classify_launchd_service_probe(Some(113), "Operation not permitted");
-
-        assert!(result.is_err());
-    }
-
-    #[cfg(unix)]
     #[test]
     fn group_lookup_grows_a_buffer_too_small_for_the_record() {
         let (gid, name) = if cfg!(target_os = "macos") {

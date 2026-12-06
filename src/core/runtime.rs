@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct CoreRuntimeRecord {
     pub(super) pid: u32,
     pub(super) ipc_path: String,
@@ -19,7 +19,10 @@ pub(super) async fn write_core_runtime_record(record: &CoreRuntimeRecord) -> Res
             .with_context(|| format!("failed to create core runtime directory {:?}", parent))?;
     }
 
-    let destination = paths.core_runtime_path();
+    write_runtime_json(paths.core_runtime_path(), record).await
+}
+
+pub(super) async fn write_runtime_json(destination: &std::path::Path, record: &impl Serialize) -> Result<()> {
     let temporary = destination.with_extension("json.tmp");
     let json = serde_json::to_vec_pretty(record)?;
     let mut file = tokio::fs::File::create(&temporary)

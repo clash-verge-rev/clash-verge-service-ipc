@@ -8,6 +8,10 @@ use std::fs::{File, OpenOptions};
 pub fn repair_active_owner_state() -> Result<Option<std::path::PathBuf>> {
     crate::prepare_service_install_directory()?;
     let _stopped_guard = acquire_stopped_service_guard()?;
+    quarantine_invalid_active_owner(false)
+}
+
+fn quarantine_invalid_active_owner(preserve_proxy_receipt: bool) -> Result<Option<std::path::PathBuf>> {
     let path = service_paths()?.active_owner_path();
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -28,12 +32,71 @@ pub fn repair_active_owner_state() -> Result<Option<std::path::PathBuf>> {
     if serde_json::from_slice::<ActiveOwnerState>(&content).is_ok() {
         return Ok(None);
     }
+    if preserve_proxy_receipt {
+        let raw: serde_json::Value = serde_json::from_slice(&content)
+            .with_context(|| format!("cannot verify proxy receipt in {path:?}; preserving the owner file"))?;
+        anyhow::ensure!(
+            raw.as_object()
+                .is_some_and(|owner| owner.get("proxy_receipt").is_none_or(serde_json::Value::is_null)),
+            "cannot verify proxy receipt in {path:?}; preserving the owner file"
+        );
+    }
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
     let backup = path.with_file_name(format!("active-owner.json.corrupt-{}-{timestamp}", std::process::id()));
     std::fs::rename(&path, &backup).context("failed to quarantine corrupt active owner state")?;
     Ok(Some(backup))
+}
+
+/// Keeps the daemon stopped while privileged maintenance replaces or removes its files.
+pub fn stop_for_maintenance(stop: impl FnOnce() -> Result<()>) -> Result<StoppedServiceGuard> {
+    let pending = crate::prepare_service_install_directory()?.join("maintenance-cores.json");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let mut records: Vec<crate::core::runtime::CoreRuntimeRecord> = match std::fs::read(&pending) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("invalid pending Service core identities")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error).context("cannot read pending Service core identities"),
+    };
+    // systemd can remove RuntimeDirectory during stop. Keep the identity even if maintenance is interrupted.
+    runtime.block_on(remember_maintenance_core(&pending, &mut records))?;
+    stop()?;
+    let guard = acquire_stopped_service_guard()?;
+    runtime.block_on(async {
+        remember_maintenance_core(&pending, &mut records).await?;
+        for record in &records {
+            anyhow::ensure!(
+                crate::core::process::process_identity(record.pid)?.as_ref() != Some(&record.identity),
+                "the previous Service core (PID {}) is still running; maintenance is incomplete",
+                record.pid
+            );
+        }
+        if let Some(backup) = quarantine_invalid_active_owner(cfg!(target_os = "macos"))? {
+            eprintln!("Quarantined corrupt active owner state at {backup:?}");
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(active) = crate::core::desired::load_active_owner().await? {
+            crate::core::proxy::ProxyScope::restored(active).finish().await?;
+        }
+        if !records.is_empty() {
+            std::fs::remove_file(&pending).context("failed to retire confirmed Service core identities")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(guard)
+}
+
+async fn remember_maintenance_core(
+    path: &std::path::Path,
+    records: &mut Vec<crate::core::runtime::CoreRuntimeRecord>,
+) -> Result<()> {
+    if let Some(record) = crate::core::runtime::read_core_runtime_record().await?
+        && !records.contains(&record)
+    {
+        records.push(record);
+        crate::core::runtime::write_runtime_json(path, records).await?;
+    }
+    Ok(())
 }
 
 pub fn cleanup_stale_owner_state() -> Result<Vec<String>> {
@@ -91,8 +154,21 @@ pub(crate) async fn persist_owner_identity(identity: &OwnerIdentity, owner_root:
     Ok(())
 }
 
-struct StoppedServiceGuard {
+#[must_use]
+pub struct StoppedServiceGuard {
     _file: File,
+}
+
+impl StoppedServiceGuard {
+    /// With no active session a later install cannot restore the core that was uninstalled.
+    pub fn retire_uninstalled_session(&self) -> Result<()> {
+        let path = service_paths()?.active_owner_path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("failed to retire Service session at {path:?}")),
+        }
+    }
 }
 
 fn acquire_stopped_service_guard() -> Result<StoppedServiceGuard> {

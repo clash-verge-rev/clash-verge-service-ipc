@@ -43,15 +43,6 @@ impl Drop for LegacyExecutionLockCleanup {
     }
 }
 
-pub(crate) fn repair_active_owner_state() -> Result<(), Error> {
-    if let Some(backup) = clash_verge_service_ipc::repair_active_owner_state()? {
-        eprintln!(
-            "Quarantined corrupt active owner state at {backup:?}; the next start will establish a new owner session"
-        );
-    }
-    Ok(())
-}
-
 pub(crate) fn enter_repair_gate() -> Result<clash_verge_service_ipc::ServiceRepairGate, Error> {
     match clash_verge_service_ipc::acquire_service_repair_gate()? {
         Some(gate) => Ok(gate),
@@ -69,6 +60,86 @@ pub(crate) fn run_maintenance_if_requested() -> Result<bool, Error> {
     let removed = clash_verge_service_ipc::cleanup_stale_owner_state()?;
     println!("Removed {} stale owner state directories", removed.len());
     Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn launchd_service_target() -> String {
+    format!("system/{}", clash_verge_service_ipc::MACOS_SERVICE_ID)
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchdInstallPlan {
+    SkipBootout,
+    Bootout,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_launchd_service_probe(exit_code: Option<i32>, diagnostic: &str) -> Result<LaunchdInstallPlan, Error> {
+    match exit_code {
+        Some(0) => Ok(LaunchdInstallPlan::Bootout),
+        Some(113) if diagnostic.contains("Could not find service") => Ok(LaunchdInstallPlan::SkipBootout),
+        _ => Err(anyhow::anyhow!(
+            "Unexpected launchctl service probe result (exit code: {:?}): {}",
+            exit_code,
+            diagnostic
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_launchd_service(debug: bool) -> Result<LaunchdInstallPlan, Error> {
+    if debug {
+        println!("Executing: launchctl print {}", launchd_service_target());
+    }
+
+    let output = std::process::Command::new("launchctl")
+        .args(["print", &launchd_service_target()])
+        .output()
+        .map_err(|e| anyhow::anyhow!("Failed to probe launchd service: {}", e))?;
+    let diagnostic = format!(
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    classify_launchd_service_probe(output.status.code(), &diagnostic)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn bootout_launchd_service(debug: bool) -> Result<(), Error> {
+    if probe_launchd_service(debug)? == LaunchdInstallPlan::Bootout {
+        run_command("launchctl", &["bootout", &launchd_service_target()], debug)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn stop_linux_service(openrc: bool, debug: bool) -> Result<(), Error> {
+    let unit = format!("{}.service", clash_verge_service_ipc::SERVICE_SLUG);
+    if openrc {
+        if openrc_script_path().try_exists()?
+            || std::path::Path::new("/run/openrc/started")
+                .join(clash_verge_service_ipc::SERVICE_SLUG)
+                .try_exists()?
+        {
+            run_command("rc-service", &[clash_verge_service_ipc::SERVICE_SLUG, "stop"], debug)?;
+        }
+    } else {
+        if let Err(stop) = run_command("systemctl", &["stop", &unit], debug) {
+            let status = std::process::Command::new("systemctl")
+                .args(["show", "--property=LoadState,ActiveState", &unit])
+                .output()?;
+            let properties = String::from_utf8_lossy(&status.stdout);
+            if !(status.status.success() || status.status.code() == Some(4))
+                || !properties.lines().any(|line| line == "LoadState=not-found")
+                || !properties.lines().any(|line| line == "ActiveState=inactive")
+            {
+                return Err(stop);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -239,5 +310,40 @@ mod tests {
             .status()?;
         assert!(status.success());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod launchd_tests {
+    #[test]
+    fn missing_launchd_service_skips_bootout() {
+        let plan = super::classify_launchd_service_probe(
+            Some(113),
+            "Could not find service \"io.github.clash-verge-rev.clash-verge-rev.service\" in domain for system",
+        )
+        .unwrap();
+
+        assert_eq!(plan, super::LaunchdInstallPlan::SkipBootout);
+    }
+
+    #[test]
+    fn loaded_launchd_service_runs_bootout() {
+        let plan = super::classify_launchd_service_probe(Some(0), "").unwrap();
+
+        assert_eq!(plan, super::LaunchdInstallPlan::Bootout);
+    }
+
+    #[test]
+    fn unexpected_launchd_exit_is_an_error() {
+        let result = super::classify_launchd_service_probe(Some(5), "Could not find service");
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn unexpected_launchd_diagnostic_is_an_error() {
+        let result = super::classify_launchd_service_probe(Some(113), "Operation not permitted");
+
+        assert!(result.is_err());
     }
 }
