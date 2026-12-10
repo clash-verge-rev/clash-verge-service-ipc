@@ -1,6 +1,4 @@
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "client")]
-use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 pub const OWNER_TOKEN_FILE_NAME: &str = ".clash-verge-service-owner-token";
@@ -55,23 +53,6 @@ impl ProtocolInfo {
             && self.protocol.revision >= min_service_revision
             && client.revision >= self.min_client_revision
     }
-
-    /// Whether this service supports in-place runtime staging.
-    /// Unlike `supports_client`, this is a capability gate rather than a compatibility gate.
-    pub const fn supports_runtime_staging(&self) -> bool {
-        self.protocol.epoch == ProtocolVersion::current().epoch
-            && self.protocol.revision >= crate::MIN_SERVICE_REVISION_FOR_RUNTIME_STAGING
-    }
-
-    pub const fn supports_runtime_file_read(&self) -> bool {
-        self.protocol.epoch == ProtocolVersion::current().epoch
-            && self.protocol.revision >= crate::MIN_SERVICE_REVISION_FOR_RUNTIME_FILE_READ
-    }
-
-    pub const fn supports_runtime_geo_read(&self) -> bool {
-        self.protocol.epoch == ProtocolVersion::current().epoch
-            && self.protocol.revision >= crate::MIN_SERVICE_REVISION_FOR_RUNTIME_GEO_READ
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +106,7 @@ pub struct RemoteProvider {
 pub struct RuntimeBundle {
     pub yaml: String,
     pub assets: Vec<RuntimeAsset>,
-    /// Defaults empty for clients older than revision 2, disabling provider-cache reuse.
+    /// Omitting providers disables reuse of their cached downloads.
     #[serde(default)]
     pub remote_providers: Vec<RemoteProvider>,
     pub core_path: String,
@@ -142,27 +123,20 @@ pub enum MacosProxyConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ProxyApplyOutcome {
-    NotRequested,
     Applied,
     DirectFallback { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StartClashRequest {
     pub runtime: RuntimeBundle,
     pub proposed_session_token: String,
-    pub macos_proxy: Option<MacosProxyConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerSessionHandle {
     pub generation: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartClashResult {
-    pub session: OwnerSessionHandle,
-    pub proxy_outcome: ProxyApplyOutcome,
 }
 
 /// Result of staging a bundle into the running core's generation.
@@ -314,7 +288,7 @@ pub struct Response<T> {
 impl Default for CoreConfig {
     fn default() -> Self {
         let core_ipc_path = if cfg!(windows) {
-            format!(r"\\.\pipe\verge-mihomo-{}", crate::CHANNEL_IDENTITY.id)
+            r"\\.\pipe\verge-mihomo-production".to_owned()
         } else if cfg!(feature = "test") {
             "/tmp/clash-verge-service-ipc-test/mihomo.sock".to_string()
         } else if cfg!(target_os = "macos") {
@@ -341,24 +315,14 @@ impl Default for WriterConfig {
     }
 }
 
-#[cfg(feature = "client")]
-pub trait JsonConvert: Serialize + for<'de> Deserialize<'de> {
-    fn to_json_value(&self) -> Result<Value, serde_json::Error> {
-        serde_json::to_value(self)
-    }
-}
-#[cfg(feature = "client")]
-impl<T> JsonConvert for T where T: Serialize + for<'de> Deserialize<'de> {}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        MacosProxyConfig, OwnerIdentity, ProtocolInfo, ProtocolVersion, RuntimeBundle, ServiceErrorCode,
-        StartClashRequest, owner_key,
+        OwnerIdentity, ProtocolInfo, ProtocolVersion, RuntimeBundle, ServiceErrorCode, StartClashRequest, owner_key,
     };
 
     #[test]
-    fn service_250_contract_round_trips_owner_session_and_proxy() {
+    fn start_rejects_proxy_fields_from_the_previous_epoch() {
         let request = StartClashRequest {
             runtime: RuntimeBundle {
                 yaml: "mode: rule\n".to_owned(),
@@ -367,15 +331,13 @@ mod tests {
                 core_path: "/tmp/mihomo".to_owned(),
             },
             proposed_session_token: "11".repeat(32),
-            macos_proxy: Some(MacosProxyConfig::Global {
-                host: "127.0.0.1".to_owned(),
-                port: 7897,
-                bypass: "localhost".to_owned(),
-            }),
         };
         let encoded = serde_json::to_vec(&request).expect("request should serialize");
         let decoded: StartClashRequest = serde_json::from_slice(&encoded).expect("request should deserialize");
         assert_eq!(decoded, request);
+        let mut stale = serde_json::to_value(request).unwrap();
+        stale["macos_proxy"] = serde_json::json!({"mode": "global", "host": "localhost", "port": 7897, "bypass": ""});
+        assert!(serde_json::from_value::<StartClashRequest>(stale).is_err());
     }
 
     #[test]
@@ -392,35 +354,6 @@ mod tests {
         let current = ProtocolVersion::current();
         assert_eq!(ProtocolVersion::parse_header(&current.header_value()), Some(current));
         assert!(ProtocolVersion::parse_header(crate::VERSION).is_none());
-    }
-
-    #[test]
-    fn staging_is_gated_separately_from_compatibility() {
-        let mut older = ProtocolInfo::current();
-        older.protocol.revision = crate::MIN_SERVICE_REVISION_FOR_RUNTIME_STAGING - 1;
-
-        assert!(
-            older.supports_client(ProtocolVersion::current(), 1),
-            "a caller with an older minimum can still use the base protocol"
-        );
-        assert!(
-            !older.supports_runtime_staging(),
-            "but it must not be asked to stage a runtime"
-        );
-        assert!(!older.supports_client(ProtocolVersion::current(), crate::MIN_REQUIRED_SERVICE_REVISION));
-        assert!(ProtocolInfo::current().supports_runtime_staging());
-    }
-
-    #[test]
-    fn staging_does_not_survive_an_epoch_change() {
-        let mut newer_epoch = ProtocolInfo::current();
-        newer_epoch.protocol.epoch += 1;
-        newer_epoch.protocol.revision = crate::MIN_SERVICE_REVISION_FOR_RUNTIME_STAGING;
-
-        assert!(
-            !newer_epoch.supports_runtime_staging(),
-            "a revision number means nothing across an epoch boundary"
-        );
     }
 
     #[test]
@@ -498,8 +431,6 @@ pub struct InstallationStatus {
     pub service_sha256: String,
     pub protocol: ProtocolInfo,
     pub cores: Vec<CoreInspection>,
-    /// Global occupancy; deliberately omits other owners' identities and process details.
-    pub core_busy: bool,
 }
 
 impl InstallationStatus {

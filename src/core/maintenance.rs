@@ -1,5 +1,7 @@
 use crate::core::desired::ActiveOwnerState;
+use crate::core::manager::CORE_TERM_GRACE;
 use crate::core::paths::service_paths;
+use crate::core::process::terminate_process_if_identity;
 use crate::{OwnerIdentity, owner_key};
 use anyhow::{Context as _, Result};
 use std::fs::{File, OpenOptions};
@@ -8,6 +10,10 @@ use std::fs::{File, OpenOptions};
 pub fn repair_active_owner_state() -> Result<Option<std::path::PathBuf>> {
     crate::prepare_service_install_directory()?;
     let _stopped_guard = acquire_stopped_service_guard()?;
+    quarantine_invalid_active_owner(false)
+}
+
+fn quarantine_invalid_active_owner(preserve_proxy_receipt: bool) -> Result<Option<std::path::PathBuf>> {
     let path = service_paths()?.active_owner_path();
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -28,12 +34,79 @@ pub fn repair_active_owner_state() -> Result<Option<std::path::PathBuf>> {
     if serde_json::from_slice::<ActiveOwnerState>(&content).is_ok() {
         return Ok(None);
     }
+    if preserve_proxy_receipt {
+        let raw: serde_json::Value = serde_json::from_slice(&content)
+            .with_context(|| format!("cannot verify proxy receipt in {path:?}; preserving the owner file"))?;
+        anyhow::ensure!(
+            raw.as_object()
+                .is_some_and(|owner| owner.get("proxy_receipt").is_none_or(serde_json::Value::is_null)),
+            "cannot verify proxy receipt in {path:?}; preserving the owner file"
+        );
+    }
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
     let backup = path.with_file_name(format!("active-owner.json.corrupt-{}-{timestamp}", std::process::id()));
     std::fs::rename(&path, &backup).context("failed to quarantine corrupt active owner state")?;
     Ok(Some(backup))
+}
+
+/// Keeps the daemon stopped while privileged maintenance replaces or removes its files.
+pub fn stop_for_maintenance(stop: impl FnOnce() -> Result<()>) -> Result<StoppedServiceGuard> {
+    use crate::core::runtime::read_core_record_at;
+
+    crate::prepare_service_install_directory()?;
+    let paths = service_paths()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let previous = runtime.block_on(read_core_record_at(paths.core_runtime_path()))?;
+    let legacy = paths.runtime_dir().join(format!("{}.core.json", crate::SERVICE_SLUG));
+    if let Some(old) = runtime.block_on(read_core_record_at(&legacy))?
+        && old.is_running()?
+        && previous.as_ref() != Some(&old)
+    {
+        if let Some(previous) = &previous {
+            anyhow::ensure!(
+                !previous.is_running()?,
+                "another recorded Service core is still running"
+            );
+        }
+        runtime.block_on(crate::core::runtime::write_core_runtime_record(&old))?;
+    }
+    stop()?;
+    let guard = acquire_stopped_service_guard()?;
+    runtime.block_on(async {
+        let current = read_core_record_at(paths.core_runtime_path()).await?;
+        let old = read_core_record_at(&legacy).await?;
+        for record in previous.iter().chain(&current).chain(&old) {
+            if record.is_running()? {
+                // The daemon that supervised this core is gone; maintenance is the last caller able to stop it.
+                eprintln!("Stopping the previous Service core (PID {})", record.pid);
+                terminate_process_if_identity(record.pid, &record.identity, CORE_TERM_GRACE)
+                    .await
+                    .with_context(|| format!("failed to stop the previous Service core {}", record.pid))?;
+            }
+            anyhow::ensure!(
+                !record.is_running()?,
+                "the previous Service core (PID {}) is still running; maintenance is incomplete",
+                record.pid
+            );
+        }
+        if let Some(backup) = quarantine_invalid_active_owner(cfg!(target_os = "macos"))? {
+            eprintln!("Quarantined corrupt active owner state at {backup:?}");
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(active) = crate::core::desired::load_active_owner().await? {
+            crate::core::proxy::ProxyScope::restored(active).finish().await?;
+        }
+        if current.is_some() {
+            std::fs::remove_file(paths.core_runtime_path()).context("failed to retire Service core identity")?;
+        }
+        if old.is_some() {
+            std::fs::remove_file(&legacy).context("failed to retire legacy Service core identity")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(guard)
 }
 
 pub fn cleanup_stale_owner_state() -> Result<Vec<String>> {
@@ -91,8 +164,21 @@ pub(crate) async fn persist_owner_identity(identity: &OwnerIdentity, owner_root:
     Ok(())
 }
 
-struct StoppedServiceGuard {
+#[must_use]
+pub struct StoppedServiceGuard {
     _file: File,
+}
+
+impl StoppedServiceGuard {
+    /// With no active session a later install cannot restore the core that was uninstalled.
+    pub fn retire_uninstalled_session(&self) -> Result<()> {
+        let path = service_paths()?.active_owner_path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("failed to retire Service session at {path:?}")),
+        }
+    }
 }
 
 fn acquire_stopped_service_guard() -> Result<StoppedServiceGuard> {
@@ -251,5 +337,70 @@ fn lock_stopped_service(file: &File, timeout: std::time::Duration) -> Result<()>
             });
         }
         std::thread::sleep(Duration::from_millis(100).min(remaining));
+    }
+}
+
+#[cfg(all(test, unix, feature = "test"))]
+mod tests {
+    use super::*;
+    use crate::core::process::{ProcessIdentity, process_identity};
+    use crate::core::runtime::{CoreRuntimeRecord, write_core_runtime_record};
+    use serial_test::serial;
+
+    fn recorded_stand_in(identity: impl FnOnce(u32) -> Result<ProcessIdentity>) -> Result<std::process::Child> {
+        let core = std::process::Command::new("sleep").args(["30"]).spawn()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(write_core_runtime_record(&CoreRuntimeRecord {
+            pid: core.id(),
+            ipc_path: String::new(),
+            identity: identity(core.id())?,
+        }))?;
+        Ok(core)
+    }
+
+    /// The kernel can report a just-killed process as gone before its exit is collectable.
+    fn exited_within(core: &mut std::process::Child) -> Result<bool> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while core.try_wait()?.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(core.try_wait()?.is_some())
+    }
+
+    #[test]
+    #[serial]
+    fn stop_for_maintenance_terminates_a_verified_surviving_core() -> Result<()> {
+        let mut core =
+            recorded_stand_in(|pid| process_identity(pid)?.context("surviving core exited before maintenance"))?;
+
+        let stopped = stop_for_maintenance(|| Ok(()));
+
+        let exited = exited_within(&mut core)?;
+        let _stopped = stopped?;
+        anyhow::ensure!(exited, "maintenance left the surviving core running");
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn stop_for_maintenance_spares_a_process_reusing_a_dead_core_pid() -> Result<()> {
+        let mut stand_in = recorded_stand_in(|_| {
+            Ok(ProcessIdentity {
+                executable: "/retired/core".into(),
+                started_at: 0,
+            })
+        })?;
+
+        let stopped = stop_for_maintenance(|| Ok(()));
+        let exited = exited_within(&mut stand_in)?;
+        stand_in.kill()?;
+        stand_in.wait()?;
+
+        let _stopped = stopped?;
+        anyhow::ensure!(
+            !exited,
+            "maintenance killed a process that only reuses the recorded PID"
+        );
+        Ok(())
     }
 }

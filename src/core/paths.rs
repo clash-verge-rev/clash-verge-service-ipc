@@ -113,13 +113,18 @@ pub fn service_paths() -> std::io::Result<ServicePaths> {
     let runtime_dir = runtime_dir();
     #[cfg(windows)]
     let runtime_dir = persistent_state_dir.join("runtime");
+    #[cfg(all(target_os = "linux", not(feature = "test")))]
+    // systemd removes the service RuntimeDirectory on stop, even if a core survives.
+    let core_runtime_path = Path::new("/run").join(format!("{}.core.json", crate::SERVICE_SLUG));
+    #[cfg(not(all(target_os = "linux", not(feature = "test"))))]
+    let core_runtime_path = runtime_dir.join("core.json");
     Ok(ServicePaths {
         desired_state_path: persistent_state_dir.join("desired-state.json"),
         persistent_state_dir,
         ipc_path: PathBuf::from(crate::IPC_PATH),
         owner_lock_path: runtime_dir.join(format!("{}.owner.lock", crate::SERVICE_SLUG)),
         pid_file_path: runtime_dir.join(format!("{}.pid", crate::SERVICE_SLUG)),
-        core_runtime_path: runtime_dir.join(format!("{}.core.json", crate::SERVICE_SLUG)),
+        core_runtime_path,
         runtime_dir,
     })
 }
@@ -219,39 +224,16 @@ pub(crate) fn unix_mihomo_ipc_path(runtime_root: &Path, uid: u32) -> PathBuf {
 }
 
 pub fn mihomo_ipc_path(identity: &OwnerIdentity) -> String {
-    match identity {
-        OwnerIdentity::Unix { uid: _uid, .. } => {
-            #[cfg(windows)]
-            {
-                let channel_id = if cfg!(feature = "test") {
-                    "test"
-                } else {
-                    crate::CHANNEL_IDENTITY.id
-                };
-                format!(r"\\.\pipe\verge-mihomo-{}-{}", channel_id, owner_key(identity))
-            }
-
-            #[cfg(unix)]
-            {
-                #[cfg(feature = "test")]
-                let runtime_root = PathBuf::from("/tmp/clash-verge-service-ipc-test");
-                #[cfg(not(feature = "test"))]
-                let runtime_root = runtime_dir();
-
-                unix_mihomo_ipc_path(&runtime_root, *_uid)
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        }
-        OwnerIdentity::Windows { .. } => {
-            let channel_id = if cfg!(feature = "test") {
-                "test"
-            } else {
-                crate::CHANNEL_IDENTITY.id
-            };
-            format!(r"\\.\pipe\verge-mihomo-{}-{}", channel_id, owner_key(identity))
-        }
+    #[cfg(unix)]
+    if let OwnerIdentity::Unix { uid, .. } = identity {
+        #[cfg(feature = "test")]
+        let root = PathBuf::from("/tmp/clash-verge-service-ipc-test");
+        #[cfg(not(feature = "test"))]
+        let root = runtime_dir();
+        return unix_mihomo_ipc_path(&root, *uid).to_string_lossy().into_owned();
     }
+    let channel = if cfg!(feature = "test") { "test" } else { "production" };
+    format!(r"\\.\pipe\verge-mihomo-{channel}-{}", owner_key(identity))
 }
 
 #[cfg(test)]

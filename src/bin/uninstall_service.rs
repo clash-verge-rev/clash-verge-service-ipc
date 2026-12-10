@@ -3,6 +3,9 @@ fn main() {
     panic!("This program is not intended to run on this platform.");
 }
 
+#[cfg(target_os = "macos")]
+#[path = "shared/launchd.rs"]
+mod launchd;
 mod shared;
 
 use anyhow::Error;
@@ -113,6 +116,7 @@ fn main() -> Result<(), Error> {
         return Ok(());
     }
     let _gate = enter_repair_gate()?;
+    let _cleanup = shared::LegacyExecutionLockCleanup;
     let debug = env::args().any(|arg| arg == "--debug");
 
     let _ = uninstall_old_service();
@@ -126,10 +130,9 @@ fn main() -> Result<(), Error> {
     );
     let service_id = clash_verge_service_ipc::MACOS_SERVICE_ID;
 
-    let _ = run_command("launchctl", &["stop", service_id], debug);
+    let stopped = clash_verge_service_ipc::stop_for_maintenance(|| launchd::bootout(debug))?;
+    stopped.retire_uninstalled_session()?;
     let _ = run_command("launchctl", &["disable", &format!("system/{}", service_id)], debug);
-    let _ = run_command("launchctl", &["bootout", &format!("system/{}", service_id)], debug);
-
     if Path::new(&plist_file).exists() {
         std::fs::remove_file(&plist_file).map_err(|e| anyhow::anyhow!("Failed to remove plist file: {}", e))?;
     }
@@ -139,9 +142,6 @@ fn main() -> Result<(), Error> {
             .map_err(|e| anyhow::anyhow!("Failed to remove bundle directory: {}", e))?;
     }
 
-    if let Err(error) = shared::repair_active_owner_state() {
-        eprintln!("Warning: failed to repair active owner state during uninstall: {error:#}");
-    }
     remove_installed_cores();
 
     Ok(())
@@ -155,19 +155,22 @@ fn main() -> Result<(), Error> {
         return Ok(());
     }
     let _gate = enter_repair_gate()?;
+    let _cleanup = shared::LegacyExecutionLockCleanup;
     let debug = env::args().any(|arg| arg == "--debug");
     let service_name = clash_verge_service_ipc::SERVICE_SLUG;
 
-    if shared::openrc_booted() {
-        let _ = run_command("rc-service", &[service_name, "stop"], debug);
+    let openrc = shared::openrc_booted();
+    let unit = format!("{service_name}.service");
+    let stopped = clash_verge_service_ipc::stop_for_maintenance(|| shared::stop_linux_service(openrc, debug))?;
+    stopped.retire_uninstalled_session()?;
+    if openrc {
         let _ = run_command("rc-update", &["del", service_name, "default"], debug);
         let script = shared::openrc_script_path();
         if script.exists() {
             std::fs::remove_file(&script).map_err(|e| anyhow::anyhow!("Failed to remove OpenRC script: {}", e))?;
         }
     } else {
-        let _ = run_command("systemctl", &["stop", &format!("{}.service", service_name)], debug);
-        let _ = run_command("systemctl", &["disable", &format!("{}.service", service_name)], debug);
+        let _ = run_command("systemctl", &["disable", &unit], debug);
 
         let unit_file = format!("/etc/systemd/system/{}.service", service_name);
         if std::path::Path::new(&unit_file).exists() {
@@ -184,9 +187,6 @@ fn main() -> Result<(), Error> {
     // A fallback publish may have displaced a locked service image aside; best-effort.
     let _ = std::fs::remove_file(target.with_extension(clash_verge_service_ipc::CORE_DISPLACED_EXTENSION));
 
-    if let Err(error) = shared::repair_active_owner_state() {
-        eprintln!("Warning: failed to repair active owner state during uninstall: {error:#}");
-    }
     remove_installed_cores();
 
     Ok(())
@@ -216,12 +216,18 @@ fn main() -> anyhow::Result<()> {
     // Resolve before deleting the SCM registration that may supply the recovery path.
     clash_verge_service_ipc::service_paths()?;
     let _gate = enter_repair_gate()?;
+    let _cleanup = shared::LegacyExecutionLockCleanup;
     let manager_access = ServiceManagerAccess::CONNECT;
     let service_manager = ServiceManager::local_computer(None::<&str>, manager_access)?;
 
     let service_access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE;
-    match service_manager.open_service(clash_verge_service_ipc::WINDOWS_SERVICE_NAME, service_access) {
-        Ok(service) => {
+    let service = match service_manager.open_service(clash_verge_service_ipc::WINDOWS_SERVICE_NAME, service_access) {
+        Ok(service) => Some(service),
+        Err(error) if has_raw_error(&error, ERROR_SERVICE_DOES_NOT_EXIST) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let stopped = clash_verge_service_ipc::stop_for_maintenance(|| {
+        if let Some(service) = &service {
             let service_status = service.query_status()?;
             if service_status.current_state != ServiceState::Stopped {
                 if let Err(error) = service.stop()
@@ -239,29 +245,29 @@ fn main() -> anyhow::Result<()> {
                     "timed out waiting for service to stop",
                 )?;
             }
-
-            service.delete()?;
-            drop(service);
-            poll_until(
-                POLL_ATTEMPTS,
-                || match service_manager.open_service(
-                    clash_verge_service_ipc::WINDOWS_SERVICE_NAME,
-                    ServiceAccess::QUERY_STATUS,
-                ) {
-                    Ok(service) => {
-                        drop(service);
-                        Ok(None)
-                    }
-                    Err(error) if has_raw_error(&error, ERROR_SERVICE_DOES_NOT_EXIST) => Ok(Some(())),
-                    Err(error) => Err(error.into()),
-                },
-                || thread::sleep(POLL_INTERVAL),
-                "timed out waiting for service deletion",
-            )?;
         }
-        // A retry must finish file cleanup even if the service was already deleted.
-        Err(error) if has_raw_error(&error, ERROR_SERVICE_DOES_NOT_EXIST) => {}
-        Err(error) => return Err(error.into()),
+        Ok(())
+    })?;
+    stopped.retire_uninstalled_session()?;
+    if let Some(service) = service {
+        service.delete()?;
+        drop(service);
+        poll_until(
+            POLL_ATTEMPTS,
+            || match service_manager.open_service(
+                clash_verge_service_ipc::WINDOWS_SERVICE_NAME,
+                ServiceAccess::QUERY_STATUS,
+            ) {
+                Ok(service) => {
+                    drop(service);
+                    Ok(None)
+                }
+                Err(error) if has_raw_error(&error, ERROR_SERVICE_DOES_NOT_EXIST) => Ok(Some(())),
+                Err(error) => Err(error.into()),
+            },
+            || thread::sleep(POLL_INTERVAL),
+            "timed out waiting for service deletion",
+        )?;
     }
     let target = clash_verge_service_ipc::prepare_service_install_directory()?.join("clash-verge-service.exe");
     if target.exists() {
@@ -270,7 +276,6 @@ fn main() -> anyhow::Result<()> {
     }
     // A fallback publish may have displaced a locked service image aside; best-effort.
     let _ = std::fs::remove_file(target.with_extension(clash_verge_service_ipc::CORE_DISPLACED_EXTENSION));
-    shared::repair_active_owner_state()?;
     remove_installed_cores();
     println!("Service uninstalled successfully. Resource cleanup warnings can be ignored.");
     Ok(())

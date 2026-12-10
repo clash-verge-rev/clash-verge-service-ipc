@@ -4,11 +4,17 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct CoreRuntimeRecord {
     pub(super) pid: u32,
     pub(super) ipc_path: String,
     pub(super) identity: ProcessIdentity,
+}
+
+impl CoreRuntimeRecord {
+    pub(super) fn is_running(&self) -> Result<bool> {
+        Ok(crate::core::process::process_identity(self.pid)?.as_ref() == Some(&self.identity))
+    }
 }
 
 pub(super) async fn write_core_runtime_record(record: &CoreRuntimeRecord) -> Result<()> {
@@ -41,19 +47,21 @@ pub(super) async fn write_core_runtime_record(record: &CoreRuntimeRecord) -> Res
 }
 
 pub(super) async fn read_core_runtime_record() -> Result<Option<CoreRuntimeRecord>> {
-    let paths = service_paths()?;
-    let content = match tokio::fs::read(paths.core_runtime_path()).await {
+    read_core_record_at(service_paths()?.core_runtime_path()).await
+}
+
+pub(super) async fn read_core_record_at(path: &std::path::Path) -> Result<Option<CoreRuntimeRecord>> {
+    let content = match tokio::fs::read(path).await {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read core runtime record {:?}", paths.core_runtime_path()));
+            return Err(error).with_context(|| format!("failed to read core runtime record {path:?}"));
         }
     };
 
     serde_json::from_slice(&content)
         .map(Some)
-        .with_context(|| format!("invalid core runtime record {:?}", paths.core_runtime_path()))
+        .with_context(|| format!("invalid core runtime record {path:?}"))
 }
 
 pub(super) async fn remove_core_runtime_record() {
