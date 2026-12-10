@@ -59,6 +59,15 @@ pub static IPC_AUTH_EXPECT: &str =
     r#"A thing of beauty is a joy for ever. Its loveliness increases; it will never pass into nothingness."#;
 
 pub static VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Executable stems shipped by the app and eligible for bundled core management.
+pub const BUNDLED_CORE_NAMES: &[&str] = &["verge-mihomo", "verge-mihomo-alpha", "clash-rs"];
+
+#[cfg(any(feature = "client", feature = "standalone"))]
+fn is_bundled_core_file(name: &str) -> bool {
+    name.strip_suffix(std::env::consts::EXE_SUFFIX)
+        .is_some_and(|stem| BUNDLED_CORE_NAMES.contains(&stem))
+}
+
 pub const PROTOCOL_EPOCH: u16 = 2;
 pub const PROTOCOL_REVISION: u16 = 6;
 pub const MIN_SUPPORTED_CLIENT_REVISION: u16 = 5;

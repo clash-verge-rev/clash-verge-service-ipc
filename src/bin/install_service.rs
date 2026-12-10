@@ -119,9 +119,6 @@ fn stage_binary(source: &Path, target: &Path) -> Result<PathBuf, Error> {
     Ok(staged)
 }
 
-/// Allowlist for auto-staging; excludes other executables shipped beside the installer.
-const BUNDLED_CORE_NAMES: [&str; 2] = ["verge-mihomo", "verge-mihomo-alpha"];
-
 fn core_file_name(stem: &str) -> String {
     if cfg!(windows) {
         format!("{stem}.exe")
@@ -431,7 +428,7 @@ fn install_bundled_cores() -> Result<(), Error> {
     sweep_core_bookkeeping_leftovers(&cores);
     let mut seen: Vec<String> = Vec::new();
     for root in roots {
-        for stem in BUNDLED_CORE_NAMES {
+        for stem in clash_verge_service_ipc::BUNDLED_CORE_NAMES {
             let name = core_file_name(stem);
             let candidate = root.join(&name);
             if seen.contains(&name) || !candidate.is_file() {
@@ -1140,19 +1137,22 @@ mod install_core_tests {
     }
 
     #[test]
-    fn combined_install_publishes_both_attested_cores_from_a_writable_directory() -> anyhow::Result<()> {
+    fn combined_install_publishes_all_attested_cores_from_a_writable_directory() -> anyhow::Result<()> {
         let root = scratch("scoop install")?;
         let stable = root.join(super::core_file_name("verge-mihomo"));
         let alpha = root.join(super::core_file_name("verge-mihomo-alpha"));
+        let clash_rs = root.join(super::core_file_name("clash-rs"));
         std::fs::write(&stable, b"stable core")?;
         std::fs::write(&alpha, b"alpha core")?;
-        let mut options = combined_options(&[stable, alpha])?;
+        std::fs::write(&clash_rs, b"rust core")?;
+        let mut options = combined_options(&[stable, alpha, clash_rs])?;
         assert!(options.install_service);
         super::prepare_requested_cores(&mut options.cores)?;
         let installed = super::publish_requested_cores(&root.join("cores"), &options.cores)?;
-        assert_eq!(installed.len(), 2);
+        assert_eq!(installed.len(), 3);
         assert_eq!(std::fs::read(&installed[0])?, b"stable core");
         assert_eq!(std::fs::read(&installed[1])?, b"alpha core");
+        assert_eq!(std::fs::read(&installed[2])?, b"rust core");
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
