@@ -12,7 +12,10 @@ pub(super) async fn inspect(
     requirements: &[CoreRequirement],
     include_service_digest: bool,
 ) -> anyhow::Result<InstallationStatus> {
-    anyhow::ensure!(requirements.len() <= 2, "at most two cores can be inspected");
+    anyhow::ensure!(
+        requirements.len() <= crate::BUNDLED_CORE_NAMES.len(),
+        "too many cores requested for inspection"
+    );
     let recovering = match load_active_owner().await? {
         Some(owner) => load_owner_desired_state(&owner.owner_key).await?.core_should_be_running,
         None => false,
@@ -50,11 +53,7 @@ pub(super) async fn inspect(
 }
 
 fn inspect_core(directory: &Path, required: &CoreRequirement) -> CoreAvailability {
-    let allowed = [
-        format!("verge-mihomo{}", std::env::consts::EXE_SUFFIX),
-        format!("verge-mihomo-alpha{}", std::env::consts::EXE_SUFFIX),
-    ];
-    if !allowed.contains(&required.name) {
+    if !crate::is_bundled_core_file(&required.name) {
         return CoreAvailability::Rejected {
             reason: "unsupported core name".into(),
         };

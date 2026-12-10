@@ -165,11 +165,7 @@ impl PreparedCores {
         };
         for core in cores {
             anyhow::ensure!(
-                [
-                    format!("verge-mihomo{}", std::env::consts::EXE_SUFFIX),
-                    format!("verge-mihomo-alpha{}", std::env::consts::EXE_SUFFIX)
-                ]
-                .contains(&core.name),
+                crate::is_bundled_core_file(&core.name),
                 "unsupported core name {}",
                 core.name
             );
@@ -523,7 +519,7 @@ mod tests {
     #[test]
     fn preparation_attests_staged_bytes_before_elevation() -> Result<()> {
         let source = Staging::new()?;
-        let name = format!("verge-mihomo{}", std::env::consts::EXE_SUFFIX);
+        let name = format!("clash-rs{}", std::env::consts::EXE_SUFFIX);
         let path = source.0.join("core with spaces and 'quotes'");
         std::fs::write(&path, b"abc")?;
         let plan = PreparedCores::new(
