@@ -18,46 +18,6 @@ pub struct CoreSource {
     pub path: PathBuf,
 }
 
-const INSTALLATION_FAILURE_PREFIX: &str = "CLASH_VERGE_INSTALLATION_FAILURE_V1=";
-
-/// The installer's final inspection, preserved across the preparation subprocess.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct InstallationVerificationError {
-    pub status: crate::InstallationStatus,
-}
-
-impl std::fmt::Display for InstallationVerificationError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "installation finished without satisfying the requested service and cores"
-        )?;
-        for core in &self.status.cores {
-            match &core.availability {
-                crate::CoreAvailability::Ready => {}
-                crate::CoreAvailability::Missing => write!(formatter, "; {}: missing", core.name)?,
-                crate::CoreAvailability::DigestMismatch => write!(formatter, "; {}: digest mismatch", core.name)?,
-                crate::CoreAvailability::Rejected { reason } => {
-                    write!(formatter, "; {}: rejected: {reason}", core.name)?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for InstallationVerificationError {}
-
-#[cfg(any(feature = "client", test))]
-impl InstallationVerificationError {
-    fn write_report(&self, mut output: impl std::io::Write) -> Result<()> {
-        output.write_all(INSTALLATION_FAILURE_PREFIX.as_bytes())?;
-        serde_json::to_writer(&mut output, self)?;
-        output.write_all(b"\n")?;
-        Ok(())
-    }
-}
-
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hash = Sha256::new();
@@ -97,13 +57,6 @@ pub fn install(installer: &Path, cores: &[CoreSource], core_only: bool, gid: Opt
 fn installation_result(output: Output) -> Result<()> {
     if output.status.success() {
         return Ok(());
-    }
-    for line in output.stdout.split(|byte| *byte == b'\n') {
-        if let Some(report) = line.strip_prefix(INSTALLATION_FAILURE_PREFIX.as_bytes())
-            && let Ok(failure) = serde_json::from_slice::<InstallationVerificationError>(report)
-        {
-            return Err(failure.into());
-        }
     }
     anyhow::bail!(
         "service installation failed: {} {}",
@@ -314,9 +267,19 @@ pub fn prepare_install_if_requested() -> Result<bool> {
         .block_on(crate::client::inspect_installation_with_digest(&requirements, true))
         .context("installation finished but its approved cores could not be verified")?;
     if !verified(&status) {
-        let failure = InstallationVerificationError { status };
-        failure.write_report(std::io::stdout().lock())?;
-        return Err(failure.into());
+        use std::fmt::Write as _;
+
+        let mut message = String::from("installation finished without satisfying the requested service and cores");
+        for core in status.cores {
+            let reason = match core.availability {
+                crate::CoreAvailability::Ready => continue,
+                crate::CoreAvailability::Missing => "missing".into(),
+                crate::CoreAvailability::DigestMismatch => "digest mismatch".into(),
+                crate::CoreAvailability::Rejected { reason } => format!("rejected: {reason}"),
+            };
+            write!(&mut message, "; {}: {reason}", core.name)?;
+        }
+        bail!(message);
     }
     Ok(true)
 }
@@ -452,72 +415,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn installation_refusal_survives_subprocess_output_and_error_context() -> Result<()> {
+    fn installer_exit_status_and_diagnostics_reach_the_caller() {
         #[cfg(unix)]
         use std::os::unix::process::ExitStatusExt as _;
         #[cfg(windows)]
         use std::os::windows::process::ExitStatusExt as _;
 
-        let reason = "path C:\\用户\\core is writable by Everyone\npermissions rejected";
-        let failure = InstallationVerificationError {
-            status: crate::InstallationStatus {
-                service_sha256: "service digest".into(),
-                protocol: crate::ProtocolInfo::current(),
-                cores: vec![crate::CoreInspection {
-                    name: "verge-mihomo.exe".into(),
-                    availability: crate::CoreAvailability::Rejected { reason: reason.into() },
-                }],
-                core_busy: true,
-            },
+        let output = |code| Output {
+            status: std::process::ExitStatus::from_raw(code),
+            stdout: b"installer diagnostics".to_vec(),
+            stderr: b"verge-mihomo.exe: rejected: untrusted location".to_vec(),
         };
-        let mut stdout = b"installer diagnostics\n".to_vec();
-        failure.write_report(&mut stdout)?;
+        assert!(installation_result(output(0)).is_ok());
+        let error = installation_result(output(1)).expect_err("failed installer reported success");
+        assert!(error.to_string().contains("installer diagnostics"));
         assert!(
-            installation_result(Output {
-                status: std::process::ExitStatus::from_raw(0),
-                stdout: stdout.clone(),
-                stderr: Vec::new(),
-            })
-            .is_ok()
+            error
+                .to_string()
+                .contains("verge-mihomo.exe: rejected: untrusted location")
         );
-        let result = installation_result(Output {
-            status: std::process::ExitStatus::from_raw(1),
-            stdout,
-            stderr: b"Error: installation finished without satisfying the requested service and cores".to_vec(),
-        })
-        .context("install service failed");
-        let error = result.expect_err("a rejected core must not be reported as installed");
-        let report = error
-            .downcast_ref::<InstallationVerificationError>()
-            .expect("installation must preserve its structured inspection");
-        assert_eq!(report.status.cores, failure.status.cores);
-        assert_eq!(report.status.service_sha256, failure.status.service_sha256);
-        assert!(report.status.core_busy);
-        assert!(format!("{error:#}").contains(reason));
-        Ok(())
-    }
-
-    #[test]
-    fn unstructured_installer_failures_keep_their_diagnostics() {
-        #[cfg(unix)]
-        use std::os::unix::process::ExitStatusExt as _;
-        #[cfg(windows)]
-        use std::os::windows::process::ExitStatusExt as _;
-
-        for stdout in [
-            "legacy installer output".to_owned(),
-            format!("{INSTALLATION_FAILURE_PREFIX}invalid json"),
-        ] {
-            let error = installation_result(Output {
-                status: std::process::ExitStatus::from_raw(1),
-                stdout: stdout.as_bytes().to_vec(),
-                stderr: b"elevation cancelled".to_vec(),
-            })
-            .expect_err("failed installers must remain errors");
-            assert!(error.downcast_ref::<InstallationVerificationError>().is_none());
-            assert!(error.to_string().contains(&stdout));
-            assert!(error.to_string().contains("elevation cancelled"));
-        }
     }
 
     #[test]

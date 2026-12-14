@@ -8,7 +8,7 @@ pub use structure::{
     OwnerSessionHandle, OwnerSessionProof, ProtocolInfo, ProtocolVersion, ProxyApplyOutcome, RemoteProvider,
     RuntimeAsset, RuntimeBundle, RuntimeFileOutcome, RuntimeFileRequest, SERVICE_PROTOCOL_HEADER,
     SESSION_TOKEN_HEX_LEN, ServiceErrorCode, ServiceLifecycleState, ServiceStatusSnapshot, StageRejection,
-    StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig, owner_key,
+    StageRuntimeOutcome, StartClashRequest, WriterConfig, owner_key,
 };
 
 pub mod paths;
@@ -72,7 +72,9 @@ pub use desired::{ActiveOwnerState, DesiredState, load_active_owner, load_owner_
 #[cfg(feature = "standalone")]
 pub use logger::{flush_service_log, init_service_logging};
 #[cfg(feature = "standalone")]
-pub use maintenance::{cleanup_stale_owner_state, repair_active_owner_state};
+pub use maintenance::{
+    StoppedServiceGuard, cleanup_stale_owner_state, repair_active_owner_state, stop_for_maintenance,
+};
 #[cfg(all(feature = "standalone", feature = "test"))]
 pub use manager::{CoreWatchdogTestConfig, set_core_watchdog_config_for_tests};
 #[cfg(feature = "standalone")]

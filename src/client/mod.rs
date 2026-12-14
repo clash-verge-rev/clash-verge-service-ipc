@@ -1,5 +1,4 @@
 use std::{
-    path::Path,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -9,7 +8,7 @@ use anyhow::Result;
 #[cfg(unix)]
 use anyhow::{Result, anyhow};
 use kode_bridge::{ClientConfig, IpcHttpClient};
-use log::{debug, warn};
+use log::debug;
 use once_cell::sync::Lazy;
 use tokio::{sync::Mutex, task::JoinHandle};
 
@@ -17,11 +16,10 @@ use tokio::{sync::Mutex, task::JoinHandle};
 mod windows_identity;
 
 use crate::{
-    AuthenticatedRequest, AuthenticatedSessionRequest, IPC_AUTH_EXPECT, IPC_PATH, IpcCommand,
-    MIN_REQUIRED_SERVICE_REVISION, MacosProxyConfig, OwnerCredentials, OwnerSessionProof, ProtocolInfo,
-    ProtocolVersion, ProxyApplyOutcome, RuntimeBundle, RuntimeFileOutcome, RuntimeFileRequest, ServiceStatusSnapshot,
-    StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig,
-    core::structure::{JsonConvert, Response},
+    AuthenticatedRequest, AuthenticatedSessionRequest, IPC_AUTH_EXPECT, IPC_PATH, IpcCommand, MacosProxyConfig,
+    OwnerCredentials, OwnerSessionHandle, OwnerSessionProof, ProtocolInfo, ProtocolVersion, ProxyApplyOutcome,
+    RuntimeBundle, RuntimeFileOutcome, RuntimeFileRequest, ServiceStatusSnapshot, StageRuntimeOutcome,
+    StartClashRequest, WriterConfig, core::structure::Response,
 };
 
 static CLIENT_STATE: Lazy<Mutex<ClientState>> = Lazy::new(|| Mutex::new(ClientState::default()));
@@ -56,7 +54,7 @@ async fn shared_client() -> Result<Arc<IpcHttpClient>> {
         return Ok(client);
     }
     state.cached = None;
-    let client = Arc::new(connect_with_config(state.config.clone().unwrap_or_default()).await?);
+    let client = Arc::new(build_client(state.config.clone().unwrap_or_default())?);
     let retained = Arc::clone(&client);
     let keeper = tokio::spawn(async move {
         let _retained = retained;
@@ -122,22 +120,20 @@ async fn protected_call<P, R>(
     timeout: Option<Duration>,
 ) -> Result<Response<R>>
 where
-    P: serde::Serialize + for<'de> serde::Deserialize<'de>,
+    P: serde::Serialize,
     R: for<'de> serde::Deserialize<'de>,
 {
     let client = shared_client().await?;
     let body = match session {
-        None => AuthenticatedRequest {
+        None => serde_json::to_value(AuthenticatedRequest {
             credentials: credentials.clone(),
             payload,
-        }
-        .to_json_value()?,
-        Some(session) => AuthenticatedSessionRequest {
+        })?,
+        Some(session) => serde_json::to_value(AuthenticatedSessionRequest {
             credentials: credentials.clone(),
             session: session.clone(),
             payload,
-        }
-        .to_json_value()?,
+        })?,
     };
     let path = command.as_ref();
     let request = protected(match verb {
@@ -181,15 +177,23 @@ pub async fn set_config(config: Option<IpcConfig>) {
 
 pub async fn connect() -> Result<IpcHttpClient> {
     let config = CLIENT_STATE.lock().await.config.clone().unwrap_or_default();
-    connect_with_config(config).await
+    let client = build_client(config)?;
+    let response = version_request(&client).send().await?;
+    anyhow::ensure!(response.is_success(), "IPC version probe failed: {}", response.status());
+    let version = response.json::<Response<ProtocolInfo>>()?;
+    anyhow::ensure!(
+        version.code == 0 && version.data.is_some(),
+        "Invalid IPC version response"
+    );
+    Ok(client)
 }
 
-async fn connect_with_config(c: IpcConfig) -> Result<IpcHttpClient> {
+fn build_client(c: IpcConfig) -> Result<IpcHttpClient> {
     debug!("Connecting to IPC at {}", IPC_PATH);
 
     #[cfg(unix)]
     {
-        if let Err(err) = Path::metadata(IPC_PATH.as_ref()) {
+        if let Err(err) = std::path::Path::metadata(IPC_PATH.as_ref()) {
             return Err(anyhow!("IPC path unavailable: {err}"));
         }
     }
@@ -211,28 +215,18 @@ async fn connect_with_config(c: IpcConfig) -> Result<IpcHttpClient> {
         },
     )?;
 
-    if let Err(e) = client
-        .get(IpcCommand::Magic.as_ref())
-        .header(IPC_AUTH_HEADER_KEY, IPC_AUTH_EXPECT)
-        .send()
-        .await
-    {
-        warn!("Failed to connect to IPC server: {}", e);
-        return Err(anyhow::anyhow!("Failed to connect to IPC server: {}", e));
-    }
-
     Ok(client)
 }
 
-pub fn is_ipc_path_exists() -> bool {
-    Path::new(IPC_PATH).exists()
+fn version_request(client: &IpcHttpClient) -> kode_bridge::HttpRequestBuilder<'_> {
+    client
+        .get(IpcCommand::GetVersion.as_ref())
+        .header(IPC_AUTH_HEADER_KEY, IPC_AUTH_EXPECT)
 }
 
 pub async fn get_version() -> Result<Response<ProtocolInfo>> {
     let client = shared_client().await?;
-    let request = client
-        .get(IpcCommand::GetVersion.as_ref())
-        .header(IPC_AUTH_HEADER_KEY, IPC_AUTH_EXPECT);
+    let request = version_request(&client);
     let response = send_cached(&client, request).await?.json::<Response<ProtocolInfo>>()?;
     Ok(response)
 }
@@ -241,20 +235,10 @@ pub async fn get_status(credentials: &OwnerCredentials) -> Result<Response<Servi
     protected_call(Verb::Get, IpcCommand::Status, credentials, None, (), None).await
 }
 
-pub async fn is_reinstall_service_needed() -> bool {
-    is_ipc_path_exists()
-        && match get_version().await {
-            Ok(resp) => resp
-                .data
-                .is_none_or(|info| !info.supports_client(ProtocolVersion::current(), MIN_REQUIRED_SERVICE_REVISION)),
-            Err(_) => true,
-        }
-}
-
 pub async fn start_clash(
     credentials: &OwnerCredentials,
     body: &StartClashRequest,
-) -> Result<Response<StartClashResult>> {
+) -> Result<Response<OwnerSessionHandle>> {
     protected_call(
         Verb::Post,
         IpcCommand::StartClash,
@@ -287,7 +271,7 @@ pub async fn stop_clash(credentials: &OwnerCredentials, session: &OwnerSessionPr
 }
 
 /// Stages `body` into the running core's generation without restarting it.
-/// Call only when [`ProtocolInfo::supports_runtime_staging`] is true; `RestartRequired` is a
+/// `RestartRequired` is a
 /// successful response that asks the caller to fall back to stop and start.
 pub async fn stage_runtime(
     credentials: &OwnerCredentials,
@@ -305,7 +289,7 @@ pub async fn stage_runtime(
     .await
 }
 
-/// Requires [`ProtocolInfo::supports_runtime_file_read`]; advance `offset` until `len` is reached.
+/// Advance `offset` until `len` is reached.
 pub async fn read_runtime_file(
     credentials: &OwnerCredentials,
     session: &OwnerSessionProof,
@@ -354,7 +338,7 @@ pub async fn set_system_proxy(
     .await
 }
 
-/// Inspects approved cores and global occupancy without exposing another owner's session.
+/// Inspects approved cores and service core activity without exposing another owner's session.
 pub async fn inspect_installation(requirements: &[crate::CoreRequirement]) -> Result<crate::InstallationStatus> {
     inspect_installation_with_digest(requirements, false).await
 }

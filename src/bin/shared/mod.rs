@@ -2,13 +2,45 @@
 
 use anyhow::Error;
 
-pub(crate) fn repair_active_owner_state() -> Result<(), Error> {
-    if let Some(backup) = clash_verge_service_ipc::repair_active_owner_state()? {
-        eprintln!(
-            "Quarantined corrupt active owner state at {backup:?}; the next start will establish a new owner session"
-        );
+// Runtime execution locks were removed; only uninstall and upgrade cleanup need the old path.
+pub(crate) struct LegacyExecutionLockCleanup;
+
+impl Drop for LegacyExecutionLockCleanup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let root = std::path::PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let root = {
+            use std::os::windows::ffi::OsStringExt as _;
+            use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+            let mut buffer = vec![0u16; 32768];
+            let size = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+            if size == 0 || size >= buffer.len() {
+                return;
+            }
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size])).join("Temp")
+        };
+        #[cfg(feature = "test")]
+        let path = root.join("clash-verge-service.core-execution-test.lock");
+        #[cfg(not(feature = "test"))]
+        let path = root.join("clash-verge-service.core-execution.lock");
+        #[cfg(unix)]
+        let _guard = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(platform_lib::O_NOFOLLOW | platform_lib::O_NONBLOCK)
+                .open(&path)
+            else {
+                return;
+            };
+            if !file.metadata().is_ok_and(|metadata| metadata.is_file()) || file.try_lock().is_err() {
+                return;
+            }
+            file
+        };
+        let _ = std::fs::remove_file(path);
     }
-    Ok(())
 }
 
 pub(crate) fn enter_repair_gate() -> Result<clash_verge_service_ipc::ServiceRepairGate, Error> {
@@ -28,6 +60,38 @@ pub(crate) fn run_maintenance_if_requested() -> Result<bool, Error> {
     let removed = clash_verge_service_ipc::cleanup_stale_owner_state()?;
     println!("Removed {} stale owner state directories", removed.len());
     Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn stop_linux_service(openrc: bool, debug: bool) -> Result<(), Error> {
+    let unit = format!("{}.service", clash_verge_service_ipc::SERVICE_SLUG);
+    if openrc {
+        if openrc_script_path().try_exists()?
+            || std::path::Path::new("/run/openrc/started")
+                .join(clash_verge_service_ipc::SERVICE_SLUG)
+                .try_exists()?
+        {
+            run_command("rc-service", &[clash_verge_service_ipc::SERVICE_SLUG, "stop"], debug)?;
+        }
+    } else {
+        let stop = run_command("systemctl", &["stop", &unit], debug);
+        // An old daemon may have restarted the core between the identity snapshot and stop.
+        let status = std::process::Command::new("systemctl")
+            .args(["show", "--all", "--property=LoadState,ActiveState,ControlGroup", &unit])
+            .output()?;
+        let properties = String::from_utf8_lossy(&status.stdout);
+        let missing = properties.lines().any(|line| line == "LoadState=not-found")
+            && properties.lines().any(|line| line == "ActiveState=inactive");
+        if missing && (status.status.success() || status.status.code() == Some(4)) {
+            return Ok(());
+        }
+        stop?;
+        anyhow::ensure!(
+            status.status.success() && properties.lines().any(|line| line == "ControlGroup="),
+            "could not confirm that the Service control group was released after stop: {properties}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

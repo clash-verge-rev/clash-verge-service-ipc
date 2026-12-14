@@ -34,30 +34,6 @@ async fn ipc_supervisor_restarts_a_stopped_listener() -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-#[tokio::test]
-#[serial]
-async fn sidecar_probe_does_not_inherit_long_client_retries() -> Result<()> {
-    let _ = stop_ipc_server().await;
-    clash_verge_service_ipc::set_config(Some(clash_verge_service_ipc::IpcConfig {
-        default_timeout: Duration::from_secs(1),
-        max_retries: 20,
-        retry_delay: Duration::from_millis(500),
-    }))
-    .await;
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        clash_verge_service_ipc::execution::check_sidecar_available(),
-    )
-    .await;
-    clash_verge_service_ipc::set_config(None).await;
-    assert!(
-        result.is_ok(),
-        "Sidecar inspection inherited the client's long retry budget"
-    );
-    Ok(())
-}
-
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
@@ -111,13 +87,12 @@ async fn core_watchdog_stops_a_bounded_crash_loop() -> Result<()> {
                 core_path: common::test_bin_path("crash_binary").to_string_lossy().into_owned(),
             },
             proposed_session_token: token.clone(),
-            macos_proxy: None,
         },
     )
     .await?;
     anyhow::ensure!(response.code == 0, "{}", response.message);
     let session = OwnerSessionProof {
-        generation: response.data.context("start omitted its result")?.session.generation,
+        generation: response.data.context("start omitted its result")?.generation,
         token,
     };
 
@@ -162,12 +137,11 @@ async fn desired_restore_recreates_the_volatile_owner_ipc_directory() -> Result<
                 core_path: common::test_bin_path("mock_binary").to_string_lossy().into_owned(),
             },
             proposed_session_token: token.clone(),
-            macos_proxy: None,
         },
     )
     .await?;
     anyhow::ensure!(response.code == 0, "{}", response.message);
-    let generation = response.data.context("no start result")?.session.generation;
+    let generation = response.data.context("no start result")?.generation;
     let before = get_status(&credentials).await?.data.context("no status")?.core_pid;
     stop_server(server).await?;
     let desired_path = clash_verge_service_ipc::service_paths()?
@@ -310,7 +284,6 @@ async fn status_and_logs_do_not_wait_for_another_owners_start() -> Result<()> {
             core_path: common::test_bin_path("crash_binary").to_string_lossy().into_owned(),
         },
         proposed_session_token: "94".repeat(32),
-        macos_proxy: None,
     };
     let first = start_clash(&a, &request).await?;
     anyhow::ensure!(first.code == 0, "{}", first.message);
@@ -337,7 +310,7 @@ async fn status_and_logs_do_not_wait_for_another_owners_start() -> Result<()> {
     let started = start.await??;
     anyhow::ensure!(started.code == 0, "{}", started.message);
     let session = OwnerSessionProof {
-        generation: started.data.context("no start result")?.session.generation,
+        generation: started.data.context("no start result")?.generation,
         token: "95".repeat(32),
     };
     let new_owner_status = get_status(&b).await?.data.context("no new owner status")?;
@@ -378,7 +351,6 @@ async fn cancelled_start_is_owned_until_shutdown_finishes_and_reaps_the_core() -
             core_path: common::test_bin_path("mock_binary").to_string_lossy().into_owned(),
         },
         proposed_session_token: "96".repeat(32),
-        macos_proxy: None,
     };
     let caller_credentials = credentials.clone();
     let caller = tokio::spawn(async move { start_clash(&caller_credentials, &request).await });
@@ -410,5 +382,57 @@ async fn cancelled_start_is_owned_until_shutdown_finishes_and_reaps_the_core() -
     assert_eq!(stop_clash(&credentials, &session).await?.code, 0);
     stop_server(server).await?;
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn unready_core_is_recorded_until_its_exit_is_confirmed() -> Result<()> {
+    let server = start_server().await?;
+    let credentials = common::owner_credentials();
+    let root = std::env::temp_dir().join(format!("service-unready-core-{}", std::process::id()));
+    std::fs::create_dir_all(&root)?;
+    let gate = root.join("core.gate");
+    let request = StartClashRequest {
+        runtime: RuntimeBundle {
+            yaml: format!(
+                "mode: direct\nfixture-ready-gate: {}\nfixture-exit-before-ready: true\n",
+                gate.display()
+            ),
+            assets: Vec::new(),
+            remote_providers: Vec::new(),
+            core_path: common::test_bin_path("mock_binary").to_string_lossy().into_owned(),
+        },
+        proposed_session_token: "97".repeat(32),
+    };
+    let caller_credentials = credentials.clone();
+    let caller = tokio::spawn(async move { start_clash(&caller_credentials, &request).await });
+    wait_until("admitted core startup", async || {
+        gate.with_extension("waiting").exists()
+    })
+    .await?;
+    let waiting_pid: u64 = std::fs::read_to_string(gate.with_extension("waiting"))?.parse()?;
+    let record_path = clash_verge_service_ipc::service_paths()?
+        .core_runtime_path()
+        .to_path_buf();
+    let recorded = wait_until("the runtime record of the unready core", async || {
+        std::fs::read(&record_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|record| record["pid"].as_u64() == Some(waiting_pid))
+    })
+    .await;
+    std::fs::write(&gate, b"exit")?;
+    let started = caller.await??;
+    stop_server(server).await?;
+    std::fs::remove_dir_all(root)?;
+    recorded?;
+    anyhow::ensure!(
+        started.code != 0,
+        "a core that exited before becoming ready was started: {}",
+        started.message
+    );
+    anyhow::ensure!(!record_path.exists(), "the terminated unready core stayed recorded");
     Ok(())
 }

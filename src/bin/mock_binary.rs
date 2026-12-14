@@ -8,13 +8,18 @@ fn main() {
         .map(|args| args[1].clone());
     if let Some(config) = args.windows(2).find(|args| args[0] == "-f")
         && let Ok(yaml) = std::fs::read_to_string(&config[1])
-        && let Some(gate) = yaml.lines().find_map(|line| line.strip_prefix("fixture-ready-gate: "))
     {
-        let gate = std::path::Path::new(gate);
-        std::fs::write(gate.with_extension("waiting"), std::process::id().to_string()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !gate.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        if let Some(gate) = yaml.lines().find_map(|line| line.strip_prefix("fixture-ready-gate: ")) {
+            let gate = std::path::Path::new(gate);
+            std::fs::write(gate.with_extension("waiting.tmp"), std::process::id().to_string()).unwrap();
+            std::fs::rename(gate.with_extension("waiting.tmp"), gate.with_extension("waiting")).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !gate.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if yaml.lines().any(|line| line == "fixture-exit-before-ready: true") {
+            std::process::exit(1);
         }
     }
 

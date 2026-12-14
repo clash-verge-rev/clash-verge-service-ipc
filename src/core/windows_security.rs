@@ -24,9 +24,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 
-#[cfg(all(feature = "client", not(feature = "test")))]
-pub(super) mod legacy_repair;
-
 #[cfg(not(feature = "test"))]
 const PRIVATE_SERVICE_DIRECTORY_SDDL: &str = "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 #[cfg(feature = "test")]
@@ -360,73 +357,14 @@ mod tests {
 
     #[cfg(all(feature = "client", not(feature = "test")))]
     #[test]
-    fn legacy_state_is_preserved_outside_the_install_directory() -> anyhow::Result<()> {
-        struct Reservation<'a>(&'a std::cell::Cell<bool>);
-        impl Drop for Reservation<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-
+    fn untrusted_nonempty_installer_directory_preserves_state() -> anyhow::Result<()> {
         let root = legacy_root()?;
-        let error = super::ensure_private_installer_directory(&root).expect_err("legacy directory must be untrusted");
-        assert!(format!("{error:#}").contains("not an empty directory"));
-        std::fs::write(root.join("desired-state.json.legacy.bak"), b"previous backup")?;
-        let reserved = std::cell::Cell::new(false);
-        let backup = super::legacy_repair::recover(&root, || {
-            assert!(super::legacy_repair::recover(&root, || Ok(())).is_err());
-            reserved.set(true);
-            Ok(Reservation(&reserved))
-        })?
-        .expect("legacy state was not recovered");
-        assert!(!root.exists());
-        std::fs::create_dir(&root)?;
-        assert!(reserved.get());
-        assert_eq!(std::fs::read_dir(&root)?.count(), 0);
-        assert_eq!(
-            std::fs::read(backup.path.join("desired-state.json"))?,
-            b"legacy state must survive"
-        );
-        assert_eq!(
-            std::fs::read(backup.path.join("desired-state.json.legacy.bak"))?,
-            b"previous backup"
-        );
-        std::fs::remove_dir(&root)?;
-        std::fs::remove_file(backup.path.join("desired-state.json"))?;
-        std::fs::remove_file(backup.path.join("desired-state.json.legacy.bak"))?;
-        std::fs::remove_dir(&backup.path)?;
-        drop(backup);
-        assert!(!reserved.get());
-        Ok(())
-    }
-
-    #[cfg(all(feature = "client", not(feature = "test")))]
-    #[test]
-    fn legacy_recovery_preserves_busy_and_unrecognized_directories() -> anyhow::Result<()> {
-        let root = legacy_root()?;
-        let busy = super::legacy_repair::recover(&root, || -> anyhow::Result<()> {
-            anyhow::bail!("service still running")
-        });
-        assert!(
-            format!("{:#}", busy.err().expect("busy service must block recovery")).contains("service still running")
-        );
+        assert!(super::ensure_private_installer_directory(&root).is_err());
         assert_eq!(
             std::fs::read(root.join("desired-state.json"))?,
             b"legacy state must survive"
         );
-        let unknown = root.join("active-owner.json");
-        std::fs::write(&unknown, b"preserve current owner")?;
-        let result = super::legacy_repair::recover(&root, || -> anyhow::Result<()> {
-            panic!("unknown contents must be rejected before reserving execution")
-        });
-        assert!(
-            format!("{:#}", result.err().expect("unknown contents must block recovery")).contains("unrecognized entry")
-        );
-        std::fs::remove_file(unknown)?;
         std::fs::remove_file(root.join("desired-state.json"))?;
-        std::fs::create_dir(root.join("desired-state.json"))?;
-        assert!(super::legacy_repair::recover(&root, || Ok(())).is_err());
-        std::fs::remove_dir(root.join("desired-state.json"))?;
         std::fs::remove_dir(root)?;
         Ok(())
     }
