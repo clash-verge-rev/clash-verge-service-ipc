@@ -304,7 +304,7 @@ fn require_no_unix_core_processes(processes: &str, include_service: bool) -> Res
     for process in processes.lines() {
         let executable = Path::new(process.trim());
         let name = executable.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        if ["verge-mihomo", "verge-mihomo-alpha", "verge-mihomo-al"].contains(&name) {
+        if crate::BUNDLED_CORE_NAMES.contains(&name) || name == "verge-mihomo-al" {
             remaining_core.get_or_insert(name);
         }
         if include_service && ["clash-verge-service", "clash-verge-ser"].contains(&name) {

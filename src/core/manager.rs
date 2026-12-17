@@ -741,36 +741,32 @@ pub async fn run_with_logging(bin_path: &str, args: &[String], owner: &OwnerIden
     // restoration and watchdog restarts reach this point without passing through
     // `prepare_runtime`, and state written by an older build can name a path this build refuses.
     let core = crate::core::runtime_generation::validate_core_path(bin_path)?;
-    let bin_path = core.executable();
+    let mut command = Command::new(core.executable());
+    command
+        .kill_on_drop(true)
+        .args(args)
+        .env("CLASH_RS_COMPATIBILITY_MODE", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     #[cfg(windows)]
-    let child = {
+    {
         let OwnerIdentity::Windows { sid } = owner else {
             return Err(anyhow!("Windows core requires a Windows owner identity"));
         };
-        Command::new(bin_path)
-            .kill_on_drop(true)
-            .args(args)
-            .env("LISTEN_NAMEDPIPE_SDDL", windows_owner_pipe_sddl(sid))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?
-    };
+        command.env("LISTEN_NAMEDPIPE_SDDL", windows_owner_pipe_sddl(sid));
+    }
 
     #[cfg(unix)]
-    let child = unsafe {
+    unsafe {
         let _ = owner;
-        Command::new(bin_path)
-            .kill_on_drop(true)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .pre_exec(|| {
-                platform_lib::umask(0o007);
-                Ok(())
-            })
-            .spawn()?
-    };
+        command.pre_exec(|| {
+            platform_lib::umask(0o007);
+            Ok(())
+        });
+    }
+
+    let child = command.spawn()?;
 
     let mut child_guard = ChildGuard {
         child: Some(child),
@@ -1111,7 +1107,6 @@ pub static CORE_MANAGER: Lazy<Arc<Mutex<CoreManager>>> = Lazy::new(|| Arc::new(M
 
 #[cfg(all(test, unix))]
 mod tests {
-
     #[test]
     fn proxy_cleanup_fixture_child() {
         if std::env::var_os("CVS_PROXY_CLEANUP_FIXTURE_CHILD").is_some() {
