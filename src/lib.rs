@@ -59,8 +59,8 @@ pub static IPC_AUTH_EXPECT: &str =
     r#"A thing of beauty is a joy for ever. Its loveliness increases; it will never pass into nothingness."#;
 
 pub static VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Executable stems shipped by the app and eligible for bundled core management.
-pub const BUNDLED_CORE_NAMES: &[&str] = &["verge-mihomo", "verge-mihomo-alpha", "clash-rs"];
+/// Executable stems eligible for service-managed installation and launch.
+pub const BUNDLED_CORE_NAMES: &[&str] = &["verge-mihomo", "verge-mihomo-alpha", "clash-rs", "clash-rs-alpha"];
 
 #[cfg(any(feature = "client", feature = "standalone"))]
 fn is_bundled_core_file(name: &str) -> bool {

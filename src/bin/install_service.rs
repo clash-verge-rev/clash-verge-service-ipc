@@ -1142,17 +1142,20 @@ mod install_core_tests {
         let stable = root.join(super::core_file_name("verge-mihomo"));
         let alpha = root.join(super::core_file_name("verge-mihomo-alpha"));
         let clash_rs = root.join(super::core_file_name("clash-rs"));
+        let clash_rs_alpha = root.join(super::core_file_name("clash-rs-alpha"));
         std::fs::write(&stable, b"stable core")?;
         std::fs::write(&alpha, b"alpha core")?;
         std::fs::write(&clash_rs, b"rust core")?;
-        let mut options = combined_options(&[stable, alpha, clash_rs])?;
+        std::fs::write(&clash_rs_alpha, b"rust alpha core")?;
+        let mut options = combined_options(&[stable, alpha, clash_rs, clash_rs_alpha])?;
         assert!(options.install_service);
         super::prepare_requested_cores(&mut options.cores)?;
         let installed = super::publish_requested_cores(&root.join("cores"), &options.cores)?;
-        assert_eq!(installed.len(), 3);
+        assert_eq!(installed.len(), 4);
         assert_eq!(std::fs::read(&installed[0])?, b"stable core");
         assert_eq!(std::fs::read(&installed[1])?, b"alpha core");
         assert_eq!(std::fs::read(&installed[2])?, b"rust core");
+        assert_eq!(std::fs::read(&installed[3])?, b"rust alpha core");
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
