@@ -738,6 +738,63 @@ fn set_macos_permissions(path: &Path, mode: u32) -> Result<(), Error> {
 }
 
 #[cfg(target_os = "macos")]
+fn legacy_service_info(service_id: &str) -> String {
+    format!(
+        include_str!("../../resources/info.plist.tmpl"),
+        display_name = clash_verge_service_ipc::SERVICE_DISPLAY_NAME,
+        service_id = service_id,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn stage_macos_service(source: &Path, bundle: &Path) -> Result<(PathBuf, PathBuf), Error> {
+    let contents = bundle.join("Contents");
+    let macos = contents.join("MacOS");
+    let target = macos.join("clash-verge-service");
+    let info = contents.join("Info.plist");
+
+    // The release signs a standalone executable. An external Info.plist makes macOS
+    // validate it as a bundle executable, for which there is no resource seal.
+    for dir in [bundle, &contents, &macos] {
+        if dir.is_symlink() {
+            bail!("refusing to follow a symlink in the service path: {dir:?}");
+        }
+    }
+    if contents.join("_CodeSignature").try_exists()? || contents.join("Resources").try_exists()? {
+        bail!("refusing to replace a packaged service bundle: {bundle:?}");
+    }
+
+    let migrate = match std::fs::symlink_metadata(&info) {
+        Ok(metadata) => {
+            if !metadata.is_file() {
+                bail!("refusing to replace non-file service entry {info:?}");
+            }
+            // Earlier releases used the app identifier and different trailing whitespace.
+            let template = legacy_service_info(clash_verge_service_ipc::MACOS_SERVICE_ID);
+            if metadata.len() > template.len() as u64 {
+                bail!("refusing to remove oversized service metadata: {info:?}");
+            }
+            let installed = std::fs::read_to_string(&info)?;
+            let installed = installed.trim_ascii_end();
+            if installed != template.trim_ascii_end()
+                && installed != legacy_service_info(clash_verge_service_ipc::MACOS_APP_BUNDLE_ID).trim_ascii_end()
+            {
+                bail!("refusing to remove unrecognized service metadata: {info:?}");
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).with_context(|| format!("failed to inspect {info:?}")),
+    };
+
+    let staged = stage_binary(source, &target)?;
+    if migrate {
+        remove_ordinary_file_if_exists(&info)?;
+    }
+    Ok((staged, target))
+}
+
+#[cfg(target_os = "macos")]
 fn main() -> Result<(), Error> {
     if clash_verge_service_ipc::management::prepare_install_if_requested()? {
         return Ok(());
@@ -758,15 +815,7 @@ fn main() -> Result<(), Error> {
 
     let bundle_path = PathBuf::from("/Library/PrivilegedHelperTools")
         .join(format!("{}.bundle", clash_verge_service_ipc::MACOS_SERVICE_ID));
-    let contents_path = bundle_path.join("Contents");
-    let macos_path = contents_path.join("MacOS");
-
-    std::fs::create_dir_all(&macos_path).map_err(|e| anyhow::anyhow!("Failed to create bundle directories: {}", e))?;
-
-    let target_binary_path = macos_path.join("clash-verge-service");
-    let staged = stage_binary(&service_binary_path, &target_binary_path)?;
-
-    let info_plist_path = contents_path.join("Info.plist");
+    let (staged, target_binary_path) = stage_macos_service(&service_binary_path, &bundle_path)?;
 
     let plist_dir = PathBuf::from("/Library/LaunchDaemons");
     if !plist_dir.exists() {
@@ -782,11 +831,6 @@ fn main() -> Result<(), Error> {
         app_bundle_id = clash_verge_service_ipc::MACOS_APP_BUNDLE_ID,
         service_binary = target_binary_path.to_string_lossy(),
     );
-    let info_plist_content = format!(
-        include_str!("../../resources/info.plist.tmpl"),
-        display_name = clash_verge_service_ipc::SERVICE_DISPLAY_NAME,
-        service_id = clash_verge_service_ipc::MACOS_SERVICE_ID,
-    );
     let plist_path = plist_file.to_string_lossy().into_owned();
 
     if launchd_install_plan == LaunchdInstallPlan::Bootout {
@@ -797,8 +841,6 @@ fn main() -> Result<(), Error> {
     // Staged where the service is already down, so a core it was running no longer holds its file.
     install_service_cores(&options.cores)?;
     publish_staged_binary(&staged, &target_binary_path)?;
-    std::fs::write(&info_plist_path, info_plist_content)
-        .with_context(|| format!("failed to write Info.plist {info_plist_path:?}"))?;
     File::create(&plist_file)
         .and_then(|mut file| file.write_all(launchd_plist_content.as_bytes()))
         .map_err(|e| anyhow::anyhow!("Failed to write plist file: {}", e))?;
@@ -1085,6 +1127,80 @@ mod install_core_tests {
         let root = std::env::temp_dir().join(format!("install-core-{label}-{}-{timestamp}", std::process::id()));
         std::fs::create_dir_all(root.join("cores"))?;
         Ok(root)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_service_preserves_standalone_signature_on_install_and_upgrade() -> anyhow::Result<()> {
+        use clash_verge_service_ipc::{MACOS_APP_BUNDLE_ID, MACOS_SERVICE_ID};
+
+        let root = scratch("service-signature")?;
+        let bundle = root.join(format!("{MACOS_SERVICE_ID}.bundle"));
+        let info = bundle.join("Contents/Info.plist");
+        // Use a signed system binary as a fixture. Never launch it or register a job.
+        let source = std::path::Path::new("/usr/bin/true");
+        let install = || -> anyhow::Result<()> {
+            let (staged, target) = super::stage_macos_service(source, &bundle)?;
+            super::publish_staged_binary(&staged, &target)?;
+            assert_eq!(target, bundle.join("Contents/MacOS/clash-verge-service"));
+            assert!(!info.try_exists()?);
+            assert_eq!(super::sha256(source)?, super::sha256(&target)?);
+            let status = std::process::Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--all-architectures"])
+                .arg(target)
+                .status()?;
+            assert!(status.success());
+            Ok(())
+        };
+
+        install()?;
+        for (id, suffix) in [
+            (MACOS_SERVICE_ID, "\n"),
+            (MACOS_SERVICE_ID, ""),
+            (MACOS_SERVICE_ID, " "),
+            (MACOS_APP_BUNDLE_ID, " "),
+        ] {
+            let template = super::legacy_service_info(id);
+            std::fs::write(&info, format!("{}{suffix}", template.trim_ascii_end()))?;
+            install()?;
+        }
+        install()?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_service_leaves_unrecognized_bundles_untouched() -> anyhow::Result<()> {
+        let root = scratch("service-metadata")?;
+        let bundle = root.join("service.bundle");
+        let contents = bundle.join("Contents");
+        std::fs::create_dir_all(&contents)?;
+        let info = contents.join("Info.plist");
+        let source = std::path::Path::new("/usr/bin/true");
+        std::fs::write(&info, "custom")?;
+        assert!(super::stage_macos_service(source, &bundle).is_err());
+        assert_eq!(std::fs::read_to_string(&info)?, "custom");
+
+        let legacy = super::legacy_service_info(clash_verge_service_ipc::MACOS_SERVICE_ID);
+        let other = root.join("other.plist");
+        std::fs::write(&other, &legacy)?;
+        std::fs::remove_file(&info)?;
+        std::os::unix::fs::symlink(&other, &info)?;
+        assert!(super::stage_macos_service(source, &bundle).is_err());
+        assert!(info.is_symlink());
+        std::fs::remove_file(&info)?;
+
+        std::fs::write(&info, &legacy)?;
+        for marker in ["_CodeSignature", "Resources"] {
+            std::fs::create_dir(contents.join(marker))?;
+            assert!(super::stage_macos_service(source, &bundle).is_err());
+            assert_eq!(std::fs::read_to_string(&info)?, legacy);
+            assert!(!contents.join("MacOS").try_exists()?);
+            std::fs::remove_dir(contents.join(marker))?;
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     fn combined_options(sources: &[PathBuf]) -> anyhow::Result<super::InstallOptions> {
